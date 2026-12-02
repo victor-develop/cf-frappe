@@ -147,6 +147,7 @@ export class ScimService {
   }): Promise<ScimUserResource> {
     const write = parseScimUser(options.resource);
     const currentState = await this.optionalAccount(options.actor, options.userId, options.tenantId);
+    const tenantId = await this.resolveTenantId(options.actor, options.tenantId);
     const externalId = externalIdForWrite(
       write,
       currentState === undefined ? undefined : scimExternalId(currentState)
@@ -160,7 +161,7 @@ export class ScimService {
       try {
         if (externalId !== undefined) {
           await this.claimExternalId(
-            options.tenantId ?? DEFAULT_TENANT_ID,
+          tenantId,
             externalId,
             userId
           );
@@ -177,7 +178,7 @@ export class ScimService {
       } catch (error) {
         if (claimedExternalId !== undefined) {
           await this.releaseExternalId(
-            options.tenantId ?? DEFAULT_TENANT_ID,
+            tenantId,
             claimedExternalId.externalId,
             claimedExternalId.userId
           );
