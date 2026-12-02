@@ -378,7 +378,12 @@ export function foldUserAccountFrom(
           break;
         }
         {
-          const { email: _email, emailVerifiedAt: _emailVerifiedAt, ...withoutEmail } = state;
+          const {
+            email: _email,
+            emailVerifiedAt: _emailVerifiedAt,
+            emailVerification: _emailVerification,
+            ...withoutEmail
+          } = state;
           state = {
             ...withoutEmail,
             version: event.sequence,

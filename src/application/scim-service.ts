@@ -1,5 +1,5 @@
 import { badRequest, conflict, notFound, validationFailed } from "../core/errors.js";
-import type { Actor, DocumentData, ValidationIssue } from "../core/types.js";
+import { DEFAULT_TENANT_ID, type Actor, type DocumentData, type ValidationIssue } from "../core/types.js";
 import type { UserAccount } from "../core/user-accounts.js";
 import type { UserAccountService } from "./user-account-service.js";
 import type { RoleService } from "./role-service.js";
@@ -13,6 +13,7 @@ import {
   parseScimGroupPatch,
   parseScimUser,
   parseScimPatch,
+  SCIM_PROVIDER_SUBJECT_PREFIX,
   scimExternalId,
   scimUserFilterMatches,
   scimGroupFilterMatches,
@@ -168,7 +169,7 @@ export class ScimService {
     const previousExternalId = scimExternalId(currentState);
     const changedExternalId = externalId !== undefined && externalId !== previousExternalId;
     try {
-      if (changedExternalId && previousExternalId !== undefined) {
+      if (externalId !== undefined) {
         await this.claimExternalId(
           options.tenantId ?? currentState.tenantId,
           externalId,
@@ -199,7 +200,7 @@ export class ScimService {
         options.tenantId,
         options.metadata
       );
-      if (changedExternalId && previousExternalId !== undefined) {
+      if (previousExternalId !== undefined && (changedExternalId || write.externalId === undefined)) {
         await this.releaseExternalId(
           options.tenantId ?? currentState.tenantId,
           previousExternalId,
@@ -208,7 +209,7 @@ export class ScimService {
       }
       return scimUserResource(account, scimExternalId(account, externalId), options.location);
     } catch (error) {
-      if (changedExternalId && previousExternalId !== undefined) {
+      if (changedExternalId && externalId !== undefined) {
         await this.releaseExternalId(
           options.tenantId ?? currentState.tenantId,
           externalId,
@@ -235,7 +236,7 @@ export class ScimService {
     const previousExternalId = scimExternalId(current);
     const changedExternalId = write.externalId !== undefined && write.externalId !== previousExternalId;
     try {
-      if (changedExternalId && previousExternalId !== undefined) {
+      if (write.externalId !== undefined) {
         await this.claimExternalId(
           options.tenantId ?? current.tenantId,
           write.externalId,
@@ -266,7 +267,7 @@ export class ScimService {
         options.tenantId,
         options.metadata
       );
-      if (changedExternalId && previousExternalId !== undefined) {
+      if (previousExternalId !== undefined && (changedExternalId || write.externalId === undefined)) {
         await this.releaseExternalId(
           options.tenantId ?? current.tenantId,
           previousExternalId,
@@ -768,6 +769,9 @@ function externalIdForWrite(
   write: ScimUserWrite,
   existingExternalId?: string | undefined
 ): string | undefined {
+  if (write.externalId?.startsWith(SCIM_PROVIDER_SUBJECT_PREFIX)) {
+    throw badRequest("SCIM externalId cannot use the reserved provider subject prefix");
+  }
   return write.externalId ?? existingExternalId;
 }
 

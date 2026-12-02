@@ -10,6 +10,7 @@ export const SCIM_ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error";
 export const SCIM_LIST_RESPONSE_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
 export const SCIM_SCHEMA_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Schema";
 export const SCIM_EXTENSION_PREFIX = "cfFrappe";
+export const SCIM_PROVIDER_SUBJECT_PREFIX = "scim:";
 
 export interface ScimUserWrite {
   readonly userName?: string | undefined;
@@ -336,10 +337,19 @@ export function scimUserFilterMatches(resource: ScimUserResource, filter: string
     throw badRequest("SCIM filter must use the form 'attribute eq \"value\"'");
   }
   const actual = scimUserFilterValue(resource, parsed.attribute);
-  if (actual === undefined) {
+  if (!isSupportedScimUserFilterAttribute(parsed.attribute)) {
     throw badRequest(`SCIM filter attribute '${parsed.attribute}' is not supported`);
   }
+  if (actual === undefined) {
+    return false;
+  }
   return actual.localeCompare(parsed.value, undefined, { sensitivity: "accent" }) === 0;
+}
+
+function isSupportedScimUserFilterAttribute(attribute: string): boolean {
+  return ["id", "username", "externalid", "email", "emails.value"].includes(
+    scimAttributePath(attribute)
+  );
 }
 
 export function scimGroupFilterMatches(resource: ScimGroupResource, filter: string | undefined): boolean {

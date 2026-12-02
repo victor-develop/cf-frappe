@@ -397,10 +397,13 @@ describe("UserAccountService", () => {
 
   it("clears email and pending verification state through an explicit email-clear command", async () => {
     const events = new InMemoryEventStore();
+    const notifier = createInMemoryAccountRecoveryNotifier();
     const userAccounts = new UserAccountService({
       events,
       passwords: deterministicPasswords(),
-      ids: deterministicIds(["clear-create-1", "clear-link-1", "clear-email-1"]),
+      ids: deterministicIds(["clear-create-1", "clear-link-1", "clear-verification-1", "clear-email-1"]),
+      recovery: notifier,
+      recoveryTokens: deterministicIds(["verification-token-1"]),
       clock: fixedClock("2026-01-02T00:00:00.000Z")
     });
     await userAccounts.create({
@@ -416,8 +419,13 @@ describe("UserAccountService", () => {
       provider: "oidc",
       subject: "subject-1",
       email: "owner@example.com",
-      emailVerified: true
+      emailVerified: false
     });
+    const verification = await userAccounts.requestEmailVerification({
+      userId: "owner@example.com",
+      tenantId: "acme"
+    });
+    expect(verification.delivered).toBe(true);
     const cleared = await userAccounts.clearEmail({
       actor: admin,
       userId: "owner@example.com",
@@ -427,10 +435,15 @@ describe("UserAccountService", () => {
     expect(cleared.enabled).toBe(true);
     expect(cleared).not.toHaveProperty("email");
     expect(cleared).not.toHaveProperty("emailVerifiedAt");
-    await expect(events.readStream(userAccountsStream("acme", "owner@example.com"))).resolves.toMatchObject([
-      { payload: { kind: "UserAccountCreated" } },
-      { payload: { kind: "UserAuthProviderLinked" } },
-      { payload: { kind: "UserEmailCleared" } }
+    expect(cleared).not.toHaveProperty("emailVerification");
+    const kinds = (await events.readStream(userAccountsStream("acme", "owner@example.com"))).map(
+      (event) => event.payload.kind
+    );
+    expect(kinds).toEqual([
+      "UserAccountCreated",
+      "UserAuthProviderLinked",
+      "UserEmailVerificationRequested",
+      "UserEmailCleared"
     ]);
   });
 
