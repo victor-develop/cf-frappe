@@ -12,7 +12,7 @@ export const MAX_SCIM_TOKEN_EXPIRY_SECONDS = 31_536_000;
 export interface ScimTokenServiceOptions {
   readonly tokens: ScimTokenStore;
   readonly tokenSecrets: PasswordHasher;
-  readonly events?: EventStore;
+  readonly events: EventStore;
   readonly ids?: IdGenerator;
   readonly clock?: Clock;
   readonly adminRoles?: readonly string[];
@@ -42,7 +42,7 @@ export interface ScimToken {
 
 export class ScimTokenService {
   private readonly tokens: ScimTokenStore;
-  private readonly events: EventStore | undefined;
+  private readonly events: EventStore;
   private readonly tokenSecrets: PasswordHasher;
   private readonly ids: IdGenerator;
   private readonly clock: Clock;
@@ -77,20 +77,18 @@ export class ScimTokenService {
         : { expiresAt: scimTokenExpiresAt(createdAt, command.expiresInSeconds) })
     };
     await this.tokens.put(record);
-    if (this.events !== undefined) {
-      await appendScimTokenAuditEvent(this.events, {
-        tenantId,
-        actor: command.actor,
-        ids: this.ids,
-        clock: this.clock,
-        payload: {
-          kind: "ScimTokenIssued",
-          tokenId,
-          name,
-          ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt })
-        }
-      });
-    }
+    await appendScimTokenAuditEvent(this.events, {
+      tenantId,
+      actor: command.actor,
+      ids: this.ids,
+      clock: this.clock,
+      payload: {
+        kind: "ScimTokenIssued",
+        tokenId,
+        name,
+        ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt })
+      }
+    });
     return { token, record: publicScimToken(record) };
   }
 
@@ -110,18 +108,16 @@ export class ScimTokenService {
     }
     const revokedAt = this.clock.now();
     await this.tokens.revoke({ tenantId: resolvedTenantId, tokenId: id, revokedAt });
-    if (this.events !== undefined) {
-      await appendScimTokenAuditEvent(this.events, {
-        tenantId: resolvedTenantId,
-        actor,
-        ids: this.ids,
-        clock: this.clock,
-        payload: {
-          kind: "ScimTokenRevoked",
-          tokenId: id
-        }
-      });
-    }
+    await appendScimTokenAuditEvent(this.events, {
+      tenantId: resolvedTenantId,
+      actor,
+      ids: this.ids,
+      clock: this.clock,
+      payload: {
+        kind: "ScimTokenRevoked",
+        tokenId: id
+      }
+    });
     return publicScimToken({ ...record, revokedAt: record.revokedAt ?? revokedAt });
   }
 

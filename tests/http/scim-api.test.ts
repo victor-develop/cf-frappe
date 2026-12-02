@@ -188,6 +188,30 @@ describe("scim api", () => {
     expect(mappingEventsAfterReplay).toHaveLength(1);
     await expect(groupReplay.json()).resolves.toMatchObject({ id: "group:Engineering" });
 
+    const noOpMappingUpdate = await app.request("/scim/v2/Groups/group%3AEngineering", {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        schemas: ["urn:ietf:params:scim:schemas:core:2.0:PatchOp"],
+        Operations: [{ op: "replace", path: "description", value: "IdP Engineering" }]
+      })
+    });
+    expect(noOpMappingUpdate.status).toBe(200);
+    expect(await services.events.readStream(scimGroupMappingsStream("acme"))).toHaveLength(1);
+
+    const crossTenantCreate = await app.request("/scim/v2/Groups?tenant=other", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ displayName: "CrossTenant" })
+    });
+    expect(crossTenantCreate.status).toBe(403);
+    const crossTenantDelete = await app.request("/scim/v2/Groups/group%3AEngineering?tenant=other", {
+      method: "DELETE",
+      headers
+    });
+    expect(crossTenantDelete.status).toBe(403);
+    await expect(services.events.readStream(scimGroupMappingsStream("other"))).resolves.toHaveLength(0);
+
     const membersAdded = await app.request("/scim/v2/Groups/group%3AEngineering", {
       method: "PATCH",
       headers,
@@ -236,6 +260,67 @@ describe("scim api", () => {
       "ScimTokenIssued",
       "ScimTokenRevoked"
     ]);
+  });
+
+  it("replaces external ids, clears emails, creates groups with members, and returns stable locations", async () => {
+    const { app, services } = await makeScimApp();
+    const token = await issueToken(app);
+    const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+    await app.request("/scim/v2/Users", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        userName: "replace@example.com",
+        externalId: "old-id",
+        emails: [{ value: "replace@example.com" }]
+      })
+    });
+    const replacedExternalId = await app.request("/scim/v2/Users/replace@example.com", {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        schemas: ["urn:ietf:params:scim:schemas:core:2.0:PatchOp"],
+        Operations: [{ op: "replace", path: "externalId", value: "new-id" }]
+      })
+    });
+    expect(replacedExternalId.status).toBe(200);
+    const byNewExternalId = await app.request("/scim/v2/Users/new-id", { headers });
+    expect(byNewExternalId.status).toBe(200);
+    await expect(byNewExternalId.json()).resolves.toMatchObject({ id: "replace@example.com", externalId: "new-id" });
+    const byOldExternalId = await app.request("/scim/v2/Users/old-id", { headers });
+    expect(byOldExternalId.status).toBe(404);
+
+    const removedEmail = await app.request("/scim/v2/Users/replace@example.com", {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        schemas: ["urn:ietf:params:scim:schemas:core:2.0:PatchOp"],
+        Operations: [{ op: "remove", path: "emails" }]
+      })
+    });
+    expect(removedEmail.status).toBe(200);
+    await expect(removedEmail.json()).resolves.not.toHaveProperty("emails");
+
+    const groupWithMembers = await app.request("/scim/v2/Groups", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        displayName: "Task Members",
+        cfFrappeRoles: ["Task Manager"],
+        members: [{ value: "replace@example.com" }]
+      })
+    });
+    expect(groupWithMembers.status).toBe(201);
+    const groupWithMembersBody = (await groupWithMembers.clone().json()) as { id: string; members?: unknown[] };
+    expect(groupWithMembersBody.id).toBe("group:Task Members");
+    expect(groupWithMembersBody.members).toEqual([{ value: "replace@example.com" }]);
+    const meta = ((await groupWithMembers.clone().json()) as { meta: { location: string } }).meta;
+    expect(meta.location).toContain("/scim/v2/Groups/group%3ATask%20Members");
+
+    const groupUser = await app.request("/scim/v2/Users/replace@example.com", { headers });
+    await expect(groupUser.json()).resolves.toMatchObject({ roles: ["Task Manager", "User"] });
+    expect(services.events.readStream(scimGroupMappingsStream("acme"))).resolves.toHaveLength(1);
   });
 
   it("validates roles, resolves external ids, rejects conflicts, filters, and paginates users", async () => {

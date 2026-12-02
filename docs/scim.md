@@ -26,7 +26,7 @@ POST /api/scim/tokens/:tokenId/revoke
 GET  /api/scim/tokens?tenant=acme
 ```
 
-An issued token is returned once. D1 stores only its hash; token IDs and secrets are random and the token verifier looks up a token by ID before checking its hash. The active-token touch is conditional on `revoked_at IS NULL` and an unexpired `expires_at`. Token issue and revoke lifecycle events are appended to an event stream. There is still a short in-flight window between successful token verification and the eventual domain write; a concurrent revoke can win only after that request has passed verification.
+An issued token is returned once. D1 stores only its hash; token IDs and secrets are random and the token verifier looks up a token by ID before checking its hash. The active-token touch is conditional on `revoked_at IS NULL` and an unexpired `expires_at`. Token issue and revoke lifecycle events are appended to an event stream; concurrent audit appends retry on version conflicts. There is still a short in-flight window between successful token verification and the eventual domain write; a concurrent revoke can win only after that request has passed verification.
 
 ## Deprovisioning is not deletion
 
@@ -34,4 +34,4 @@ An issued token is returned once. D1 stores only its hash; token IDs and secrets
 
 ## Idempotency
 
-Single-user SCIM PUT, PATCH, provider-sync, enable, disable, and role writes are translated to domain commands. Replaying the same request after it has already applied the same state reaches a no-op decision and appends no duplicate state event. Group create retries with the same `displayName` return the existing mapping without a second event. A multi-user membership patch validates every target user and resulting role set before writing, but if a concurrent account write conflicts mid-way, an earlier per-user change can already have committed; callers should retry from the current resource.
+Single-user SCIM PUT, PATCH, provider-sync, enable, disable, and role writes are translated to domain commands. Replaying the same request after it has already applied the same state reaches a no-op decision and appends no duplicate state event. Group create retries with the same `displayName` return the existing mapping without a second event. Membership changes across multiple users are committed in a single event batch after validating every target user and resulting role set; a concurrent stream conflict fails the entire batch.

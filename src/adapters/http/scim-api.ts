@@ -11,6 +11,7 @@ import {
   SCIM_GROUP_SCHEMA,
   SCIM_LIST_RESPONSE_SCHEMA,
   SCIM_PATCH_SCHEMA,
+  SCIM_SCHEMA_SCHEMA,
   SCIM_USER_SCHEMA,
   parseScimListOptions,
   scimListResponse
@@ -78,7 +79,13 @@ export function createScimApi(options: ScimApiOptions): Hono {
       location: scimLocation(c.req.url, "Users", String((body as Record<string, unknown>).userName ?? "")),
       metadata: scimMetadata(c.req.raw)
     });
-    return c.json(data, 201);
+    return c.json({
+      ...data,
+      meta: {
+        ...data.meta,
+        location: scimLocation(c.req.url, "Users", data.id)
+      }
+    }, 201);
   });
 
   app.get("/scim/v2/Users", async (c) => {
@@ -154,7 +161,13 @@ export function createScimApi(options: ScimApiOptions): Hono {
       location: scimLocation(c.req.url, "Groups", String((body as Record<string, unknown>).displayName ?? "")),
       metadata: scimMetadata(c.req.raw)
     });
-    return c.json(data, 201);
+    return c.json({
+      ...data,
+      meta: {
+        ...data.meta,
+        location: scimLocation(c.req.url, "Groups", data.id)
+      }
+    }, 201);
   });
 
   app.get("/scim/v2/Groups", async (c) => {
@@ -322,6 +335,7 @@ function resourceTypes() {
 function schemas() {
   return [
     {
+      schemas: [SCIM_SCHEMA_SCHEMA],
       id: SCIM_USER_SCHEMA,
       name: "User",
       description: "cf-frappe user account",
@@ -342,29 +356,34 @@ function schemas() {
         },
         { name: "roles", type: "complex", multiValued: true, required: false, mutability: "readWrite", returned: "default", subAttributes: [scimSubAttribute("value", "string")] },
         scimAttribute("active", "boolean", false, "none")
-      ]
+      ],
+      meta: { resourceType: "Schema" }
     },
     {
+      schemas: [SCIM_SCHEMA_SCHEMA],
       id: SCIM_GROUP_SCHEMA,
       name: "Group",
       description: "cf-frappe role catalog entry",
       attributes: [
         scimAttribute("displayName", "string", true, "none"),
         scimAttribute("description", "string", false, "none"),
-        scimAttribute("description", "string", false, "none"),
         scimAttribute("active", "boolean", false, "none"),
         { name: "members", type: "complex", multiValued: true, required: false, mutability: "readWrite", returned: "default", subAttributes: [scimSubAttribute("value", "string"), scimSubAttribute("display", "string")] }
-      ]
+      ],
+      meta: { resourceType: "Schema" }
     },
     {
+      schemas: [SCIM_SCHEMA_SCHEMA],
       id: SCIM_PATCH_SCHEMA,
       name: "PatchOp",
       description: "SCIM patch operations",
       attributes: [
         { name: "Operations", type: "complex", multiValued: true, required: true, mutability: "readOnly", returned: "default", subAttributes: [scimSubAttribute("op", "string"), scimSubAttribute("path", "string"), scimSubAttribute("value", "string")] }
-      ]
+      ],
+      meta: { resourceType: "Schema" }
     },
     {
+      schemas: [SCIM_SCHEMA_SCHEMA],
       id: SCIM_LIST_RESPONSE_SCHEMA,
       name: "ListResponse",
       description: "SCIM list response",
@@ -372,7 +391,8 @@ function schemas() {
         scimAttribute("totalResults", "integer", true, "none"),
         scimAttribute("startIndex", "integer", true, "none"),
         scimAttribute("itemsPerPage", "integer", true, "none")
-      ]
+      ],
+      meta: { resourceType: "Schema" }
     }
   ];
 }

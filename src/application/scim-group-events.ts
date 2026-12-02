@@ -80,6 +80,7 @@ export function foldScimGroupMappingsFrom(
         groups.set(event.payload.groupId, {
           groupId: event.payload.groupId,
           displayName: event.payload.displayName,
+          ...(event.payload.description === undefined ? {} : { description: event.payload.description }),
           roles: [...event.payload.roles],
           enabled: true,
           createdAt: event.occurredAt,
@@ -94,6 +95,7 @@ export function foldScimGroupMappingsFrom(
         groups.set(event.payload.groupId, {
           ...current,
           ...(event.payload.displayName === undefined ? {} : { displayName: event.payload.displayName }),
+          ...(event.payload.description === undefined ? {} : { description: event.payload.description }),
           ...(event.payload.description === undefined ? {} : { description: event.payload.description }),
           ...(event.payload.roles === undefined ? {} : { roles: [...event.payload.roles] }),
           ...(event.payload.enabled === undefined ? {} : { enabled: event.payload.enabled }),

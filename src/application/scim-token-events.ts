@@ -4,6 +4,7 @@ import type { Actor, DocumentData, DomainEvent, NewDomainEvent, TenantId } from 
 import type { EventStore } from "../ports/event-store.js";
 import type { IdGenerator } from "../ports/id-generator.js";
 import type { Clock } from "../ports/clock.js";
+import { isDocumentConflictError } from "./concurrency-policy.js";
 
 export type ScimTokenAuditEventPayload =
   | {
@@ -46,21 +47,32 @@ export async function appendScimTokenAuditEvent(
   }
 ): Promise<void> {
   const stream = scimTokenAuditStream(input.tenantId);
-  const currentVersion = await events.currentVersion(stream);
-  await events.append(stream, currentVersion, [
-    {
-      id: input.ids.next("evt_"),
-      tenantId: input.tenantId,
-      stream,
-      type: scimTokenAuditEventType(input.payload),
-      doctype: "__ScimTokenAudit",
-      documentName: "tokens",
-      actorId: input.actor.id,
-      occurredAt: input.clock.now(),
-      payload: input.payload,
-      metadata: input.metadata ?? {}
-    } satisfies NewDomainEvent<ScimTokenAuditEventPayload>
-  ]);
+  let attempts = 0;
+  for (;;) {
+    const currentVersion = await events.currentVersion(stream);
+    try {
+      await events.append(stream, currentVersion, [
+        {
+          id: input.ids.next("evt_"),
+          tenantId: input.tenantId,
+          stream,
+          type: scimTokenAuditEventType(input.payload),
+          doctype: "__ScimTokenAudit",
+          documentName: "tokens",
+          actorId: input.actor.id,
+          occurredAt: input.clock.now(),
+          payload: input.payload,
+          metadata: input.metadata ?? {}
+        } satisfies NewDomainEvent<ScimTokenAuditEventPayload>
+      ]);
+      return;
+    } catch (error) {
+      if (!isDocumentConflictError(error) || attempts >= 2) {
+        throw error;
+      }
+      attempts += 1;
+    }
+  }
 }
 
 export function isScimTokenAuditEvent(

@@ -40,7 +40,12 @@ export class InMemoryScimTokenStore implements ScimTokenStore {
     readonly usedAt: string;
   }): Promise<boolean> {
     const record = this.records.get(options.tokenId);
-    if (record === undefined || record.tenantId !== options.tenantId || record.revokedAt !== undefined) {
+    if (
+      record === undefined ||
+      record.tenantId !== options.tenantId ||
+      record.revokedAt !== undefined ||
+      (record.expiresAt !== undefined && Date.parse(record.expiresAt) <= Date.parse(options.usedAt))
+    ) {
       return false;
     }
     this.records.set(options.tokenId, { ...record, lastUsedAt: options.usedAt });

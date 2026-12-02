@@ -87,7 +87,7 @@ export class ScimService {
     const account = await this.syncAccount(options.actor, {
       userId,
       roles,
-      ...(write.email === undefined ? {} : { email: write.email }),
+      ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
       ...(externalId === undefined ? {} : { externalId }),
       active: write.active ?? true
     }, options.tenantId, options.metadata);
@@ -142,7 +142,7 @@ export class ScimService {
       const account = await this.syncAccount(options.actor, {
         userId,
         roles,
-        ...(write.email === undefined ? {} : { email: write.email }),
+        ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
         ...(externalId === undefined ? {} : { externalId }),
         active: write.active ?? true
       }, options.tenantId, options.metadata);
@@ -155,14 +155,21 @@ export class ScimService {
     const syncedAccount = await this.syncAccount(options.actor, {
       userId: currentState.userId,
       roles,
-      ...(write.email === undefined ? {} : { email: write.email }),
+      ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
       ...(externalId === undefined ? {} : { externalId })
     }, options.tenantId, options.metadata);
-    const account = await this.changeAccountEnabled(
+    let account = await this.changeAccountEnabled(
       options.actor,
       syncedAccount,
       currentState.enabled,
       write.active ?? currentState.enabled,
+      options.tenantId,
+      options.metadata
+    );
+    const clearedEmail = await this.clearAccountEmail(
+      options.actor,
+      account,
+      write.email,
       options.tenantId,
       options.metadata
     );
@@ -188,14 +195,21 @@ export class ScimService {
     const syncedAccount = await this.syncAccount(options.actor, {
       userId: current.userId,
       ...(roles === undefined ? {} : { roles }),
-      ...(write.email === undefined ? {} : { email: write.email }),
+      ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
       ...(write.externalId === undefined ? {} : { externalId: write.externalId })
     }, options.tenantId, options.metadata);
-    const account = await this.changeAccountEnabled(
+    let account = await this.changeAccountEnabled(
       options.actor,
       syncedAccount,
       current.enabled,
       write.active ?? current.enabled,
+      options.tenantId,
+      options.metadata
+    );
+    account = await this.clearAccountEmail(
+      options.actor,
+      account,
+      write.email,
       options.tenantId,
       options.metadata
     );
@@ -233,6 +247,20 @@ export class ScimService {
     }
     const roles = write.roles ?? [displayName];
     await this.validateRoles(options.actor, options.tenantId, roles);
+    const membership = await this.planMembership({
+      actor: options.actor,
+      mapping: {
+        groupId,
+        displayName,
+        roles,
+        enabled: write.enabled ?? true
+      },
+      currentMembers: [],
+      addMembers: [],
+      removeMembers: [],
+      ...(write.members === undefined ? {} : { replaceMembers: write.members }),
+      ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId })
+    });
     const mapping = await this.mappings.create({
       actor: options.actor,
       groupId,
@@ -242,6 +270,7 @@ export class ScimService {
       ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
       ...(options.metadata === undefined ? {} : { metadata: options.metadata })
     });
+    await this.applyMembership(options.actor, membership, options.metadata, options.tenantId);
     return this.groupResource(mapping, options.actor, options.tenantId, options.location);
   }
 
@@ -316,7 +345,7 @@ export class ScimService {
       ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
       ...(options.metadata === undefined ? {} : { metadata: options.metadata })
     });
-    await this.applyMembership(options.actor, membership, options.metadata);
+    await this.applyMembership(options.actor, membership, options.metadata, options.tenantId);
     return this.groupResource(updated, options.actor, options.tenantId, options.location);
   }
 
@@ -355,7 +384,7 @@ export class ScimService {
       ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
       ...(options.metadata === undefined ? {} : { metadata: options.metadata })
     });
-    await this.applyMembership(options.actor, membership, options.metadata);
+    await this.applyMembership(options.actor, membership, options.metadata, options.tenantId);
     return this.groupResource(updated, options.actor, options.tenantId, options.location);
   }
 
@@ -459,17 +488,15 @@ export class ScimService {
   private async applyMembership(
     actor: Actor,
     changes: readonly ScimMembershipChange[],
-    metadata: DocumentData | undefined
+    metadata: DocumentData | undefined,
+    tenantId?: string
   ): Promise<void> {
-    for (const change of changes) {
-      await this.users.changeRoles({
-        actor,
-        userId: change.userId,
-        expectedVersion: change.expectedVersion,
-        roles: change.roles,
-        ...(metadata === undefined ? {} : { metadata: metadata })
-      });
-    }
+    await this.users.applyRoleChanges({
+      actor,
+      changes,
+      ...(tenantId === undefined ? {} : { tenantId }),
+      ...(metadata === undefined ? {} : { metadata: metadata })
+    });
   }
 
   private async optionalGroup(
@@ -599,7 +626,7 @@ export class ScimService {
       provider: SCIM_PROVIDER,
       subject: externalIdForSync(write.userId, write.externalId),
       userId: write.userId,
-      ...(write.email === undefined ? {} : { email: write.email }),
+      ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
       ...(write.roles === undefined ? {} : { roles: write.roles }),
       ...(write.active === undefined ? {} : { enabled: write.active }),
       ...(tenantId === undefined ? {} : { tenantId }),
@@ -626,6 +653,25 @@ export class ScimService {
       ...(metadata === undefined ? {} : { metadata })
     };
     return enabled ? this.users.enable(command) : this.users.disable(command);
+  }
+
+  private async clearAccountEmail(
+    actor: Actor,
+    account: UserAccount,
+    email: string | null | undefined,
+    tenantId?: string,
+    metadata?: DocumentData
+  ): Promise<UserAccount> {
+    if (email !== null || account.email === undefined) {
+      return account;
+    }
+    return this.users.clearEmail({
+      actor,
+      userId: account.userId,
+      ...(tenantId === undefined ? {} : { tenantId }),
+      expectedVersion: account.version,
+      ...(metadata === undefined ? {} : { metadata })
+    });
   }
 }
 

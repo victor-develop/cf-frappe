@@ -1,4 +1,5 @@
-import { badRequest, conflict, notFound } from "../core/errors.js";
+import { badRequest, conflict, notFound, permissionDenied } from "../core/errors.js";
+import { DEFAULT_TENANT_ID, SYSTEM_MANAGER_ROLE } from "../core/types.js";
 import { normalizeRoleName } from "../core/roles.js";
 import { scimGroupMappingsStream } from "../core/streams.js";
 import type { Actor, DocumentData, TenantId } from "../core/types.js";
@@ -17,6 +18,7 @@ export interface ScimGroupMappingServiceOptions {
   readonly events: EventStore;
   readonly ids?: IdGenerator;
   readonly clock?: Clock;
+  readonly adminRoles?: readonly string[];
 }
 
 export interface CreateScimGroupMappingCommand {
@@ -44,15 +46,17 @@ export class ScimGroupMappingService {
   private readonly events: EventStore;
   private readonly ids: IdGenerator;
   private readonly clock: Clock;
+  private readonly adminRoles: readonly string[];
 
   constructor(options: ScimGroupMappingServiceOptions) {
     this.events = options.events;
     this.ids = options.ids ?? cryptoIdGenerator;
     this.clock = options.clock ?? systemClock;
+    this.adminRoles = options.adminRoles ?? [SYSTEM_MANAGER_ROLE];
   }
 
   async create(command: CreateScimGroupMappingCommand): Promise<ScimGroupMappingRecord> {
-    const tenantId = command.tenantId ?? command.actor.tenantId ?? "default";
+    const tenantId = resolveScimGroupTenant(command.actor, this.adminRoles, command.tenantId);
     const state = await this.stateFor(tenantId);
     ensureScimGroupMappingDoesNotExist(state, command.groupId);
     ensureScimGroupDisplayNameAvailable(state, command.groupId, command.displayName);
@@ -84,18 +88,26 @@ export class ScimGroupMappingService {
   }
 
   async update(command: UpdateScimGroupMappingCommand): Promise<ScimGroupMappingRecord> {
-    const tenantId = command.tenantId ?? command.actor.tenantId ?? "default";
+    const tenantId = resolveScimGroupTenant(command.actor, this.adminRoles, command.tenantId);
     const state = await this.stateFor(tenantId);
     const current = existingScimGroupMapping(state, command.groupId);
-    if (
-      command.displayName !== undefined &&
-      command.displayName !== current.displayName
-    ) {
-      ensureScimGroupDisplayNameAvailable(state, current.groupId, command.displayName);
-    }
     const roles = command.roles === undefined ? undefined : uniqueRoles(command.roles);
     if (roles !== undefined && roles.length === 0) {
       throw badRequest("SCIM group mapping requires at least one role");
+    }
+    const nextDisplayName = command.displayName === undefined ? undefined : normalizeRequiredScimGroupText(command.displayName, "SCIM group displayName");
+    if (nextDisplayName !== undefined && nextDisplayName !== current.displayName) {
+      ensureScimGroupDisplayNameAvailable(state, current.groupId, nextDisplayName);
+    }
+    const description = command.description;
+    const enabled = command.enabled;
+    if (
+      (nextDisplayName === undefined || nextDisplayName === current.displayName) &&
+      (description === undefined || description === current.description) &&
+      (roles === undefined || roleSetsEqual(roles, current.roles)) &&
+      (enabled === undefined || enabled === current.enabled)
+    ) {
+      return current;
     }
     const saved = await appendScimGroupMappingEvent(this.events, {
       tenantId,
@@ -107,8 +119,8 @@ export class ScimGroupMappingService {
       payload: {
         kind: "ScimGroupMappingUpdated",
         groupId: current.groupId,
-        ...(command.description === undefined ? {} : { description: command.description }),
-        ...(command.displayName === undefined ? {} : { displayName: normalizeRequiredScimGroupText(command.displayName, "SCIM group displayName") }),
+        ...(nextDisplayName === undefined ? {} : { displayName: nextDisplayName }),
+        ...(description === undefined ? {} : { description }),
         ...(roles === undefined ? {} : { roles }),
         ...(command.enabled === undefined ? {} : { enabled: command.enabled })
       }
@@ -122,12 +134,12 @@ export class ScimGroupMappingService {
   }
 
   async get(actor: Actor, groupId: string, tenantId?: TenantId): Promise<ScimGroupMappingRecord> {
-    const resolvedTenantId = tenantId ?? actor.tenantId ?? "default";
+    const resolvedTenantId = resolveScimGroupTenant(actor, this.adminRoles, tenantId);
     return existingScimGroupMapping(await this.stateFor(resolvedTenantId), groupId);
   }
 
   async list(actor: Actor, tenantId?: TenantId): Promise<ScimGroupMappingState> {
-    const resolvedTenantId = tenantId ?? actor.tenantId ?? "default";
+    const resolvedTenantId = resolveScimGroupTenant(actor, this.adminRoles, tenantId);
     return this.stateFor(resolvedTenantId);
   }
 
@@ -137,6 +149,26 @@ export class ScimGroupMappingService {
       await this.events.readStream(scimGroupMappingsStream(tenantId))
     );
   }
+}
+
+function roleSetsEqual(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((role, index) => role === right[index]);
+}
+
+function resolveScimGroupTenant(
+  actor: Actor,
+  adminRoles: readonly string[],
+  explicitTenantId: TenantId | undefined
+): TenantId {
+  if (!adminRoles.some((role) => actor.roles.includes(role))) {
+    throw permissionDenied(`Actor '${actor.id}' cannot manage SCIM group mappings`);
+  }
+  const actorTenantId = actor.tenantId ?? DEFAULT_TENANT_ID;
+  const tenantId = explicitTenantId ?? actorTenantId;
+  if (tenantId !== actorTenantId) {
+    throw permissionDenied(`Actor '${actor.id}' cannot manage SCIM group mappings for tenant '${tenantId}'`);
+  }
+  return tenantId;
 }
 
 function existingScimGroupMapping(state: ScimGroupMappingState, groupId: string): ScimGroupMappingRecord {

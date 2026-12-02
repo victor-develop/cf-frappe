@@ -8,12 +8,13 @@ export const SCIM_GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group";
 export const SCIM_PATCH_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:PatchOp";
 export const SCIM_ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error";
 export const SCIM_LIST_RESPONSE_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
+export const SCIM_SCHEMA_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Schema";
 export const SCIM_EXTENSION_PREFIX = "cfFrappe";
 
 export interface ScimUserWrite {
   readonly userName?: string | undefined;
   readonly externalId?: string | undefined;
-  readonly email?: string | undefined;
+  readonly email?: string | null | undefined;
   readonly roles?: readonly string[] | undefined;
   readonly active?: boolean | undefined;
 }
@@ -368,7 +369,7 @@ export function scimExternalId(account: UserAccount, requested?: string | undefi
 interface MutableScimUserWrite {
   userName: string;
   externalId: string | undefined;
-  email?: string | undefined;
+  email?: string | null | undefined;
   roles: readonly string[];
   active: boolean | undefined;
 }
@@ -404,11 +405,11 @@ function parseScimPatchOperation(operation: unknown): ScimUserPatch {
   }
   if (field === "externalid") {
     const externalId = scimOptionalString(operationBody, ["value"], "externalId");
-    return { op, externalId };
+    return op === "remove" ? { op, externalId: undefined } : { op, externalId };
   }
   if (field === "emails" || field === "email") {
     const email = parseScimEmail(value);
-    return { op, email };
+    return op === "remove" ? { op, email: null } : { op, email };
   }
   if (field === "active") {
     return { op, active: parseScimBoolean(value, "active") };
@@ -517,7 +518,7 @@ function scimPatchCollection(
     return [...current, ...values.filter((value) => !currentSet.has(value.toLowerCase()))];
   }
   const removing = new Set(values.map((item) => item.toLowerCase()));
-  return current.filter((item) => values.length === 0 || !removing.has(item.toLowerCase()));
+  return current.filter((item) => !removing.has(item.toLowerCase()));
 }
 
 function scimMemberFilterValue(path: string): string | undefined {

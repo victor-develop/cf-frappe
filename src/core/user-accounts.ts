@@ -84,6 +84,17 @@ export type UserAccountStateEventPayload =
       readonly emailVerifiedAt?: string | null;
     }
   | {
+      readonly kind: "UserAuthProviderSubjectReplaced";
+      readonly userId: string;
+      readonly provider: string;
+      readonly previousSubject: string;
+      readonly subject: string;
+      readonly email?: string;
+      readonly roles?: readonly string[];
+      readonly enabled?: boolean;
+      readonly emailVerifiedAt?: string | null;
+    }
+  | {
       readonly kind: "UserPasswordRehashed";
       readonly userId: string;
       readonly passwordHash: string;
@@ -126,6 +137,10 @@ export type UserAccountStateEventPayload =
       readonly email: string;
     }
   | {
+      readonly kind: "UserEmailCleared";
+      readonly userId: string;
+    }
+  | {
       readonly kind: "UserRolesChanged";
       readonly userId: string;
       readonly roles: readonly string[];
@@ -145,6 +160,7 @@ export const USER_ACCOUNT_STATE_PAYLOAD_KINDS = Object.freeze([
   "UserAccountCreated",
   "UserAuthProviderLinked",
   "UserAuthProviderSynced",
+  "UserAuthProviderSubjectReplaced",
   "UserPasswordChanged",
   "UserPasswordRehashed",
   "UserPasswordResetRequested",
@@ -152,6 +168,7 @@ export const USER_ACCOUNT_STATE_PAYLOAD_KINDS = Object.freeze([
   "UserPasswordResetDeliveryFailed",
   "UserEmailVerificationRequested",
   "UserEmailVerified",
+  "UserEmailCleared",
   "UserEmailVerificationDeliveryFailed",
   "UserRolesChanged",
   "UserAccountEnabled",
@@ -221,6 +238,26 @@ export function foldUserAccountFrom(
           ...applyProviderAccountPatch(state, event.payload, event.occurredAt),
           version: event.sequence,
           providers: upsertProviderLink(state.providers, event.payload, undefined, event.occurredAt),
+          updatedAt: event.occurredAt
+        };
+        break;
+      case "UserAuthProviderSubjectReplaced":
+        if (event.payload.userId !== userId || !state.exists) {
+          break;
+        }
+        state = {
+          ...applyProviderAccountPatch(state, event.payload, event.occurredAt),
+          version: event.sequence,
+          providers: upsertProviderLink(
+            removeProviderLink(
+              state.providers,
+              event.payload.provider,
+              event.payload.previousSubject
+            ),
+            event.payload,
+            event.occurredAt,
+            event.occurredAt
+          ),
           updatedAt: event.occurredAt
         };
         break;
@@ -331,6 +368,19 @@ export function foldUserAccountFrom(
           const { emailVerification: _emailVerification, ...withoutVerification } = state;
           state = {
             ...withoutVerification,
+            version: event.sequence,
+            updatedAt: event.occurredAt
+          };
+        }
+        break;
+      case "UserEmailCleared":
+        if (event.payload.userId !== userId || !state.exists) {
+          break;
+        }
+        {
+          const { email: _email, emailVerifiedAt: _emailVerifiedAt, ...withoutEmail } = state;
+          state = {
+            ...withoutEmail,
             version: event.sequence,
             updatedAt: event.occurredAt
           };
@@ -499,6 +549,16 @@ function upsertProviderLink(
     ...providers.filter((provider) => provider.provider !== payload.provider || provider.subject !== payload.subject),
     link
   ].sort((left, right) => `${left.provider}:${left.subject}`.localeCompare(`${right.provider}:${right.subject}`));
+}
+
+function removeProviderLink(
+  providers: readonly UserAuthProviderLink[],
+  provider: string,
+  subject: string
+): readonly UserAuthProviderLink[] {
+  return providers.filter(
+    (providerLink) => !(providerLink.provider === provider && providerLink.subject === subject)
+  );
 }
 
 function providerLinkEmailVerifiedAt(
