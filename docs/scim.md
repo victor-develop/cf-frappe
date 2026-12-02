@@ -37,3 +37,5 @@ An issued token is returned once. D1 stores only its hash; token IDs and secrets
 ## Idempotency
 
 Single-user SCIM PUT, PATCH, provider-sync, enable, disable, and role writes are translated to domain commands. Replaying the same request after it has already applied the same state reaches a no-op decision and appends no duplicate state event. Group create retries with the same `displayName` return the existing mapping without a second event. Membership changes across multiple users are committed in a single event batch after validating every target user and resulting role set; a concurrent stream conflict fails the entire batch.
+
+The externalId mapping row and the account event append are currently separate writes; a future transaction/outbox should make replacement fully atomic. Similarly, token rows and token audit events are separate writes today. Group mapping metadata can commit before a concurrent membership batch fails, but the multi-user role changes themselves are atomic. These are tracked follow-ups rather than completed transactional guarantees.

@@ -156,14 +156,34 @@ export class ScimService {
       await this.ensureUserAvailable(options.actor, userId, externalId, options.tenantId);
       const roles = write.roles ?? ["User"];
       await this.validateRoles(options.actor, options.tenantId, roles);
-      const account = await this.syncAccount(options.actor, {
-        userId,
-        roles,
-        ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
-        ...(externalId === undefined ? {} : { externalId }),
-        active: write.active ?? true
-      }, options.tenantId, options.metadata);
-      return scimUserResource(account, scimExternalId(account, externalId), options.location);
+      let claimedExternalId: { readonly externalId: string; readonly userId: string } | undefined;
+      try {
+        if (externalId !== undefined) {
+          await this.claimExternalId(
+            options.tenantId ?? DEFAULT_TENANT_ID,
+            externalId,
+            userId
+          );
+          claimedExternalId = { externalId, userId };
+        }
+        const account = await this.syncAccount(options.actor, {
+          userId,
+          roles,
+          ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
+          ...(externalId === undefined ? {} : { externalId }),
+          active: write.active ?? true
+        }, options.tenantId, options.metadata);
+        return scimUserResource(account, scimExternalId(account, externalId), options.location);
+      } catch (error) {
+        if (claimedExternalId !== undefined) {
+          await this.releaseExternalId(
+            options.tenantId ?? DEFAULT_TENANT_ID,
+            claimedExternalId.externalId,
+            claimedExternalId.userId
+          );
+        }
+        throw error;
+      }
     }
     await this.ensureUserNameImmutable(write, currentState);
     const previousExternalId = scimExternalId(currentState);
