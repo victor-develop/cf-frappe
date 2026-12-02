@@ -1,5 +1,5 @@
 import { badRequest } from "../core/errors.js";
-import type { RoleRecord } from "../core/roles.js";
+import type { ScimGroupMappingRecord } from "./scim-group-events.js";
 import type { UserAccount } from "../core/user-accounts.js";
 import type { JsonValue } from "../core/types.js";
 
@@ -8,20 +8,28 @@ export const SCIM_GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group";
 export const SCIM_PATCH_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:PatchOp";
 export const SCIM_ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error";
 export const SCIM_LIST_RESPONSE_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
+export const SCIM_EXTENSION_PREFIX = "cfFrappe";
 
 export interface ScimUserWrite {
-  readonly userId?: string | undefined;
+  readonly userName?: string | undefined;
   readonly externalId?: string | undefined;
   readonly email?: string | undefined;
   readonly roles?: readonly string[] | undefined;
   readonly active?: boolean | undefined;
 }
 
-export interface ScimUserResource extends ScimUserWrite {
+export interface ScimUserPatch extends ScimUserWrite {
+  readonly op: "add" | "remove" | "replace";
+}
+
+export interface ScimUserResource {
+  readonly schemas: readonly string[];
+  readonly id: string;
   readonly userName: string;
-  readonly userId: string;
   readonly externalId: string;
-  readonly roles: readonly string[];
+  readonly emails?: readonly ScimEmail[];
+  readonly roles?: readonly string[];
+  readonly active: boolean;
   readonly meta: {
     readonly resourceType: "User";
     readonly created?: string;
@@ -32,14 +40,18 @@ export interface ScimUserResource extends ScimUserWrite {
 
 export interface ScimGroupWrite {
   readonly displayName: string;
-  readonly description?: string;
-  readonly enabled?: boolean;
+  readonly description?: string | undefined;
+  readonly enabled?: boolean | undefined;
+  readonly roles?: readonly string[] | undefined;
+  readonly members?: readonly string[] | undefined;
 }
 
 export interface ScimGroupResource {
+  readonly schemas: readonly string[];
   readonly id: string;
   readonly displayName: string;
   readonly description?: string;
+  readonly roles?: readonly string[];
   readonly active: boolean;
   readonly members?: readonly ScimGroupMember[];
   readonly meta: {
@@ -55,9 +67,17 @@ export interface ScimGroupMember {
   readonly display?: string;
 }
 
+export interface ScimEmail {
+  readonly value: string;
+  readonly primary?: boolean;
+}
+
 export interface ScimGroupPatch {
+  readonly displayName?: string | undefined;
   readonly description?: string | undefined;
   readonly enabled?: boolean | undefined;
+  readonly roles?: readonly string[] | undefined;
+  readonly replaceMembers?: readonly string[] | undefined;
   readonly addMembers: readonly string[];
   readonly removeMembers: readonly string[];
 }
@@ -80,14 +100,15 @@ export const SCIM_MAX_PAGE_SIZE = 1_000;
 
 export function parseScimUser(value: unknown): ScimUserWrite {
   const body = scimObject(value, "SCIM user");
-  const userId = optionalScimString(body.userName, "userName");
-  const externalId = optionalScimString(body.externalId, "externalId");
-  const email = parseScimEmail(body.emails) ?? optionalScimString(body.email, "email");
-  const roles = parseScimRoleValues(body.roles);
-  const groups = parseScimGroupValues(body.groups);
-  const active = body.active === undefined ? undefined : parseScimBoolean(body.active, "active");
+  const userName = scimOptionalString(body, ["userName", "username"], "userName");
+  const externalId = scimOptionalString(body, ["externalId", "externalid"], "externalId");
+  const email = parseScimEmail(scimBodyValue(body, "emails")) ?? scimOptionalString(body, ["email"], "email");
+  const roles = parseScimRoleValues(scimBodyValue(body, "roles"));
+  const groups = parseScimGroupValues(scimBodyValue(body, "groups"));
+  const activeValue = scimBodyValue(body, "active");
+  const active = activeValue === undefined ? undefined : parseScimBoolean(activeValue, "active");
   return {
-    ...(userId === undefined ? {} : { userId }),
+    ...(userName === undefined ? {} : { userName }),
     ...(externalId === undefined ? {} : { externalId }),
     ...(email === undefined ? {} : { email }),
     ...(roles === undefined ? {} : { roles }),
@@ -96,9 +117,9 @@ export function parseScimUser(value: unknown): ScimUserWrite {
   };
 }
 
-export function parseScimPatch(value: unknown): readonly ScimUserWrite[] {
+export function parseScimPatch(value: unknown): readonly ScimUserPatch[] {
   const body = scimObject(value, "SCIM patch operation");
-  const operations = body.Operations;
+  const operations = scimBodyValue(body, "Operations");
   if (!Array.isArray(operations) || operations.length === 0) {
     throw badRequest("SCIM patch Operations must include at least one operation");
   }
@@ -107,27 +128,27 @@ export function parseScimPatch(value: unknown): readonly ScimUserWrite[] {
 
 export function applyScimUserPatch(
   current: ScimUserResource,
-  patches: readonly ScimUserWrite[]
+  patches: readonly ScimUserPatch[]
 ): ScimUserWrite {
   const result: MutableScimUserWrite = {
-    userId: current.userId,
+    userName: current.userName,
     externalId: current.externalId,
-    ...(current.email === undefined ? {} : { email: current.email }),
-    roles: [...current.roles],
+    ...(current.emails === undefined || current.emails.length === 0 ? {} : { email: current.emails[0]?.value }),
+    roles: [...(current.roles ?? [])],
     active: current.active
   };
   for (const patch of patches) {
-    if (patch.userId !== undefined) {
-      result.userId = patch.userId;
+    if (patch.userName !== undefined) {
+      result.userName = patch.userName;
     }
-    if (patch.externalId !== undefined) {
+    if ("externalId" in patch) {
       result.externalId = patch.externalId;
     }
-    if (patch.email !== undefined) {
+    if ("email" in patch) {
       result.email = patch.email;
     }
     if (patch.roles !== undefined) {
-      result.roles = [...patch.roles];
+      result.roles = scimPatchCollection(result.roles ?? [], patch.roles, patch.op);
     }
     if (patch.active !== undefined) {
       result.active = patch.active;
@@ -138,68 +159,105 @@ export function applyScimUserPatch(
 
 export function parseScimGroup(value: unknown): ScimGroupWrite {
   const body = scimObject(value, "SCIM group");
-  const displayName = optionalScimString(body.displayName, "displayName");
+  const displayName = scimOptionalString(body, ["displayName", "displayname"], "displayName");
   if (displayName === undefined) {
     throw badRequest("SCIM group displayName is required");
   }
-  const description = optionalScimString(body.description, "description");
-  const active = body.active === undefined ? undefined : parseScimBoolean(body.active, "active");
+  const description = scimOptionalString(body, ["description"], "description");
+  const activeValue = scimBodyValue(body, "active");
+  const enabled = activeValue === undefined ? undefined : parseScimBoolean(activeValue, "active");
+  const roles = parseScimRoleValues(
+    scimBodyValue(body, `${SCIM_EXTENSION_PREFIX}Roles`) ?? scimBodyValue(body, "roles")
+  );
+  const members = parseScimMemberIds(scimBodyValue(body, "members"), false);
   return {
     displayName,
     ...(description === undefined ? {} : { description }),
-    ...(active === undefined ? {} : { enabled: active })
+    ...(enabled === undefined ? {} : { enabled }),
+    ...(roles === undefined ? {} : { roles }),
+    ...(members.length === 0 ? {} : { members })
   };
 }
 
 export function parseScimGroupPatch(current: ScimGroupResource, value: unknown): ScimGroupPatch {
   const body = scimObject(value, "SCIM patch operation");
-  const operations = body.Operations;
+  const operations = scimBodyValue(body, "Operations");
   if (!Array.isArray(operations) || operations.length === 0) {
     throw badRequest("SCIM patch Operations must include at least one operation");
   }
-  const result: {
-    description?: string | undefined;
-    enabled?: boolean | undefined;
-    readonly addMembers: string[];
-    readonly removeMembers: string[];
-  } = {
+  const result: MutableScimGroupPatch = {
     addMembers: [],
     removeMembers: []
   };
   for (const operation of operations) {
     const patch = scimObject(operation, "SCIM patch operation");
-    const op = optionalScimString(patch.op, "op")?.toLowerCase();
-    const path = optionalScimString(patch.path, "path");
+    const op = scimOptionalString(patch, ["op"], "op")?.toLowerCase();
+    const path = scimOptionalString(patch, ["path"], "path");
     const value = patch.value;
     if (op !== "add" && op !== "remove" && op !== "replace") {
       throw badRequest("SCIM patch op must be add, remove, or replace");
     }
-    if (path !== undefined && scimPathField(path) === "description") {
-      result.description = optionalScimString(value, "description");
+    const field = path === undefined ? undefined : scimPathField(path);
+    if (field === "description") {
+      if (op !== "replace") {
+        throw badRequest("SCIM group description supports replace operations only");
+      }
+      result.description = scimOptionalString(patch, ["value"], "description");
       continue;
     }
-    if (path !== undefined && (scimPathField(path) === "active" || scimPathField(path) === "enabled")) {
+    if (field === "active" || field === "enabled") {
       result.enabled = parseScimBoolean(value, "active");
       continue;
     }
-    if (path !== undefined && scimPathField(path) !== "members") {
-      throw badRequest(`SCIM group patch path '${path}' is not supported`);
-    }
-    if (op === "replace" && path === undefined) {
-      const replacement = parseScimGroup(patch.value);
-      result.description = replacement.description;
-      result.enabled = replacement.enabled;
+    if (field === `${SCIM_EXTENSION_PREFIX.toLowerCase()}roles` || field === "roles") {
+      const roles = parseScimRoleValues(value);
+      if (roles === undefined) {
+        throw badRequest("SCIM group role patch requires role values");
+      }
+      if (op === "replace") {
+        result.roles = roles;
+      } else if (op === "add") {
+        result.roles = [...new Set([...(result.roles ?? []), ...roles])];
+      } else {
+        const removing = new Set(roles.map((role) => role.toLowerCase()));
+        result.roles = (result.roles ?? []).filter((role) => !removing.has(role.toLowerCase()));
+      }
       continue;
     }
-    const filterValue = path === undefined ? undefined : scimMemberFilterValue(path);
+    if (field === undefined) {
+      if (op !== "replace") {
+        throw badRequest("SCIM group replace without a path is the only supported no-path operation");
+      }
+      const replacement = parseScimGroup(patch.value);
+      result.displayName = replacement.displayName;
+      result.description = replacement.description;
+      result.enabled = replacement.enabled;
+      result.roles = replacement.roles;
+      if (replacement.members !== undefined) {
+        result.replaceMembers = replacement.members;
+      }
+      continue;
+    }
+    if (field !== "members") {
+      throw badRequest(`SCIM group patch path '${path}' is not supported`);
+    }
+    const filterValue = scimMemberFilterValue(path ?? "");
     const memberIds = filterValue === undefined
       ? parseScimMemberIds(value, op === "remove")
       : [filterValue];
     if (op === "add") {
       result.addMembers.push(...memberIds);
-    } else {
-      result.removeMembers.push(...memberIds);
+      continue;
     }
+    if (op === "remove") {
+      if (memberIds.length === 0 && path !== undefined && scimPathField(path) === "members") {
+        result.removeMembers.push(...(current.members ?? []).map((member) => member.value));
+        continue;
+      }
+      result.removeMembers.push(...memberIds);
+      continue;
+    }
+    result.replaceMembers = memberIds;
   }
   return result;
 }
@@ -230,10 +288,11 @@ export function scimUserResource(
   location: string
 ): ScimUserResource {
   return {
-    userId: account.userId,
+    schemas: [SCIM_USER_SCHEMA],
+    id: account.userId,
     userName: account.userId,
     externalId,
-    ...(account.email === undefined ? {} : { email: account.email }),
+    ...(account.email === undefined ? {} : { emails: [{ value: account.email, primary: true }] }),
     roles: [...account.roles],
     active: account.enabled,
     meta: {
@@ -245,25 +304,29 @@ export function scimUserResource(
   };
 }
 
-export function scimGroupResource(role: RoleRecord, location: string): ScimGroupResource {
+export function scimGroupResource(
+  group: ScimGroupMappingRecord,
+  location: string,
+  members: readonly ScimGroupMember[] = []
+): ScimGroupResource {
   return {
-    id: role.name,
-    displayName: role.name,
-    ...(role.description === undefined ? {} : { description: role.description }),
-    active: role.enabled,
+    schemas: [SCIM_GROUP_SCHEMA],
+    id: group.groupId,
+    displayName: group.displayName,
+    ...(group.description === undefined ? {} : { description: group.description }),
+    ...(group.roles.length === 0 ? {} : { roles: [...group.roles] }),
+    active: group.enabled,
+    members,
     meta: {
       resourceType: "Group",
-      ...(role.createdAt === undefined ? {} : { created: role.createdAt }),
-      ...(role.updatedAt === undefined ? {} : { lastModified: role.updatedAt }),
+      ...(group.createdAt === undefined ? {} : { created: group.createdAt }),
+      ...(group.updatedAt === undefined ? {} : { lastModified: group.updatedAt }),
       location
     }
   };
 }
 
-export function scimUserFilterMatches(
-  resource: ScimUserResource,
-  filter: string | undefined
-): boolean {
+export function scimUserFilterMatches(resource: ScimUserResource, filter: string | undefined): boolean {
   if (filter === undefined) {
     return true;
   }
@@ -272,7 +335,26 @@ export function scimUserFilterMatches(
     throw badRequest("SCIM filter must use the form 'attribute eq \"value\"'");
   }
   const actual = scimUserFilterValue(resource, parsed.attribute);
-  return actual?.localeCompare(parsed.value, undefined, { sensitivity: "accent" }) === 0;
+  if (actual === undefined) {
+    throw badRequest(`SCIM filter attribute '${parsed.attribute}' is not supported`);
+  }
+  return actual.localeCompare(parsed.value, undefined, { sensitivity: "accent" }) === 0;
+}
+
+export function scimGroupFilterMatches(resource: ScimGroupResource, filter: string | undefined): boolean {
+  if (filter === undefined) {
+    return true;
+  }
+  const parsed = parseScimEqualityFilter(filter);
+  if (parsed === undefined) {
+    throw badRequest("SCIM filter must use the form 'attribute eq \"value\"'");
+  }
+  const attribute = scimAttributePath(parsed.attribute);
+  const actual = attribute === "id" ? resource.id : attribute === "displayname" ? resource.displayName : undefined;
+  if (actual === undefined) {
+    throw badRequest(`SCIM filter attribute '${parsed.attribute}' is not supported`);
+  }
+  return actual.localeCompare(parsed.value, undefined, { sensitivity: "accent" }) === 0;
 }
 
 export function scimExternalId(account: UserAccount, requested?: string | undefined): string {
@@ -283,69 +365,64 @@ export function scimExternalId(account: UserAccount, requested?: string | undefi
   return provider?.subject ?? account.userId;
 }
 
-export function scimMetadata(input: DocumentData) {
-  return input;
-}
-
 interface MutableScimUserWrite {
-  userId: string;
-  externalId: string;
-  email?: string;
+  userName: string;
+  externalId: string | undefined;
+  email?: string | undefined;
   roles: readonly string[];
   active: boolean | undefined;
 }
 
-type DocumentData = Record<string, JsonValue>;
+interface MutableScimGroupPatch {
+  displayName?: string | undefined;
+  description?: string | undefined;
+  enabled?: boolean | undefined;
+  roles?: readonly string[] | undefined;
+  replaceMembers?: readonly string[] | undefined;
+  addMembers: string[];
+  removeMembers: string[];
+}
 
-function parseScimPatchOperation(operation: unknown): ScimUserWrite {
+function parseScimPatchOperation(operation: unknown): ScimUserPatch {
   const operationBody = scimObject(operation, "SCIM patch operation");
-  const op = optionalScimString(operationBody.op, "op")?.toLowerCase();
+  const op = scimOptionalString(operationBody, ["op"], "op")?.toLowerCase();
   if (op !== "add" && op !== "remove" && op !== "replace") {
     throw badRequest("SCIM patch op must be add, remove, or replace");
   }
-  const path = optionalScimString(operationBody.path, "path");
+  const path = scimOptionalString(operationBody, ["path"], "path");
   if (path === undefined) {
-    return parseScimUserPatchValue(operationBody.value);
+    if (op === "remove") {
+      throw badRequest("SCIM user remove requires a path");
+    }
+    return { op, ...parseScimUserPatchValue(operationBody.value) };
   }
   const field = scimPathField(path);
   const value = operationBody.value;
-  if (field === "userName") {
-    const userId = optionalScimString(value, "userName");
-    return userId === undefined ? {} : { userId };
+  if (field === "username") {
+    const userName = scimOptionalString(operationBody, ["value"], "userName");
+    return { op, ...(userName === undefined ? {} : { userName }) };
   }
-  if (field === "externalId") {
-    const externalId = optionalScimString(value, "externalId");
-    return externalId === undefined ? {} : { externalId };
+  if (field === "externalid") {
+    const externalId = scimOptionalString(operationBody, ["value"], "externalId");
+    return { op, externalId };
   }
   if (field === "emails" || field === "email") {
-    const email = optionalScimString(value, "email");
-    return email === undefined ? {} : { email };
+    const email = parseScimEmail(value);
+    return { op, email };
   }
   if (field === "active") {
-    return { active: parseScimBoolean(value, "active") };
+    return { op, active: parseScimBoolean(value, "active") };
   }
   if (field === "roles") {
-    const roles = parseScimRoleValues(value);
-    if (op === "remove" && roles === undefined) {
-      return { roles: [] };
-    }
-    if (roles === undefined) {
-      return {};
-    }
-    if (op === "add") {
-      return { roles: [...roles] };
-    }
-    return { roles };
+    return { op, roles: parseScimRoleValues(value) ?? [] };
   }
   if (field === "groups" || field === "members") {
-    const groups = parseScimGroupValues(value);
-    if (groups === undefined) {
+    const filterValue = scimMemberFilterValue(path);
+    const groups = filterValue === undefined ? parseScimGroupValues(value) : [filterValue];
+    if (groups === undefined && op !== "remove") {
       throw badRequest("SCIM group patch requires group values");
     }
-    if (op === "remove") {
-      return {};
-    }
-    return { roles: groups };
+    return { op, roles: groups ?? [] };
   }
   throw badRequest(`SCIM user patch path '${path}' is not supported`);
 }
@@ -357,7 +434,7 @@ function parseScimUserPatchValue(value: unknown): ScimUserWrite {
 
 function parseScimEmail(value: unknown): string | undefined {
   if (typeof value === "string") {
-    return optionalScimString(value, "email");
+    return scimText(value, "email");
   }
   if (!Array.isArray(value)) {
     return undefined;
@@ -366,7 +443,7 @@ function parseScimEmail(value: unknown): string | undefined {
     const item = typeof entry === "object" && entry !== null && !Array.isArray(entry)
       ? entry as Record<string, unknown>
       : undefined;
-    const email = item === undefined ? undefined : optionalScimString(item.value, "email");
+    const email = item === undefined ? undefined : scimText(item.value, "email");
     if (email !== undefined) {
       return email;
     }
@@ -380,7 +457,7 @@ function parseScimRoleValues(value: unknown): readonly string[] | undefined {
   }
   const roles: string[] = [];
   for (const entry of value) {
-    const role = optionalScimString(
+    const role = scimText(
       typeof entry === "object" && entry !== null && !Array.isArray(entry)
         ? (entry as Record<string, unknown>).value
         : entry,
@@ -403,8 +480,8 @@ function parseScimGroupValues(value: unknown): readonly string[] | undefined {
       ? entry as Record<string, unknown>
       : undefined;
     const group = item === undefined
-      ? optionalScimString(entry, "group")
-      : optionalScimString(item.value ?? item.displayName, "group");
+      ? scimText(entry, "group")
+      : scimText(item.value ?? item.displayName, "group");
     if (group !== undefined) {
       groups.push(group);
     }
@@ -419,12 +496,28 @@ function parseScimMemberIds(value: unknown, allowEmpty: boolean): readonly strin
     const item = typeof entry === "object" && entry !== null && !Array.isArray(entry)
       ? entry as Record<string, unknown>
       : undefined;
-    const memberId = item === undefined ? optionalScimString(entry, "member") : optionalScimString(item.value, "member");
+    const memberId = item === undefined ? scimText(entry, "member") : scimText(item.value, "member");
     if (memberId !== undefined) {
       memberIds.push(memberId);
     }
   }
   return memberIds;
+}
+
+function scimPatchCollection(
+  current: readonly string[],
+  values: readonly string[],
+  op: "add" | "remove" | "replace"
+): readonly string[] {
+  if (op === "replace") {
+    return [...new Set(values)];
+  }
+  const currentSet = new Set(current.map((item) => item.toLowerCase()));
+  if (op === "add") {
+    return [...current, ...values.filter((value) => !currentSet.has(value.toLowerCase()))];
+  }
+  const removing = new Set(values.map((item) => item.toLowerCase()));
+  return current.filter((item) => values.length === 0 || !removing.has(item.toLowerCase()));
 }
 
 function scimMemberFilterValue(path: string): string | undefined {
@@ -434,8 +527,13 @@ function scimMemberFilterValue(path: string): string | undefined {
 }
 
 function scimPathField(path: string): string {
-  const [first] = path.split(".");
-  return (first ?? path).split("[")[0]?.trim() ?? "";
+  const attribute = scimAttributePath(path.split(".")[0] ?? path);
+  return attribute.split("[")[0] ?? attribute;
+}
+
+function scimAttributePath(path: string): string {
+  const lastSchemaSegment = path.split(":").pop() ?? path;
+  return lastSchemaSegment.trim().toLowerCase();
 }
 
 function parseScimEqualityFilter(filter: string): { readonly attribute: string; readonly value: string } | undefined {
@@ -450,16 +548,16 @@ function parseScimEqualityFilter(filter: string): { readonly attribute: string; 
 }
 
 function scimUserFilterValue(resource: ScimUserResource, attribute: string): string | undefined {
-  switch (attribute) {
+  const normalized = scimAttributePath(attribute);
+  switch (normalized) {
     case "id":
     case "username":
-      return resource.userId;
+      return resource.userName;
     case "externalid":
       return resource.externalId;
     case "email":
-      return resource.email;
     case "emails.value":
-      return resource.email;
+      return resource.emails?.[0]?.value;
     default:
       return undefined;
   }
@@ -480,7 +578,31 @@ function scimObject(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function optionalScimString(value: unknown, field: string): string | undefined {
+function scimBodyValue(body: Record<string, unknown>, name: string): unknown {
+  const normalized = name.toLowerCase();
+  const exact = body[name];
+  if (exact !== undefined) {
+    return exact;
+  }
+  const key = Object.keys(body).find((candidate) => candidate.toLowerCase() === normalized);
+  return key === undefined ? undefined : body[key];
+}
+
+function scimOptionalString(
+  body: Record<string, unknown>,
+  names: readonly string[],
+  field: string
+): string | undefined {
+  for (const name of names) {
+    const value = scimBodyValue(body, name);
+    if (value !== undefined) {
+      return scimText(value, field);
+    }
+  }
+  return undefined;
+}
+
+function scimText(value: unknown, field: string): string | undefined {
   if (value === undefined) {
     return undefined;
   }

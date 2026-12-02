@@ -18,9 +18,9 @@ export interface ScimTokenStore {
     readonly tokenId: string;
     readonly revokedAt: string;
   }): Promise<void>;
-  touchLastUsed(options: {
+  touchActive(options: {
     readonly tenantId: string;
     readonly tokenId: string;
     readonly usedAt: string;
-  }): Promise<void>;
+  }): Promise<boolean>;
 }

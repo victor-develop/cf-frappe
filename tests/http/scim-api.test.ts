@@ -1,6 +1,8 @@
 import {
   InMemoryScimTokenStore,
+  RoleCatalogUserRoleValidator,
   RoleService,
+  ScimGroupMappingService,
   ScimService,
   ScimTokenService,
   SYSTEM_MANAGER_ROLE,
@@ -10,6 +12,9 @@ import {
   fixedClock,
   unsafeHeaderActorResolver,
   userAccountsStream,
+  scimGroupMappingsStream,
+  roleCatalogStream,
+  scimTokenAuditStream,
   type ActorResolver,
   type PasswordHasher
 } from "../../src";
@@ -24,7 +29,7 @@ const adminHeaders = {
 
 describe("scim api", () => {
   it("issues tenant bearer tokens, provisions users idempotently, and maps groups", async () => {
-    const { app, services, userAccounts } = makeScimApp();
+    const { app, services, userAccounts } = await makeScimApp();
     const issued = await app.request("/api/scim/tokens", {
       method: "POST",
       headers: adminHeaders,
@@ -42,6 +47,19 @@ describe("scim api", () => {
       status: "403"
     });
 
+    for (const request of [
+      { method: "POST", url: "/api/scim/tokens", body: JSON.stringify({ name: "Escalate" }) },
+      { method: "GET", url: "/api/scim/tokens" },
+      { method: "POST", url: "/api/scim/tokens/scim_token-1/revoke" }
+    ] as const) {
+      const denied = await app.request(request.url, {
+        method: request.method,
+        headers,
+        ...(request.body === undefined ? {} : { body: request.body })
+      });
+      expect(denied.status).toBe(403);
+    }
+
     const created = await app.request("/scim/v2/Users", {
       method: "POST",
       headers,
@@ -55,9 +73,11 @@ describe("scim api", () => {
     });
     expect(created.status).toBe(201);
     await expect(created.json()).resolves.toMatchObject({
+      schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+      id: "ada@example.com",
       userName: "ada@example.com",
       externalId: "ada-id",
-      email: "ada@example.com",
+      emails: [{ value: "ada@example.com", primary: true }],
       roles: ["User"],
       active: true,
       meta: { resourceType: "User" }
@@ -108,6 +128,9 @@ describe("scim api", () => {
     });
     expect(replaced.status).toBe(200);
     await expect(replaced.json()).resolves.toMatchObject({
+      schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+      id: "ada@example.com",
+      emails: [{ value: "ada@example.com", primary: true }],
       roles: ["Task Manager", "User"],
       active: false
     });
@@ -130,6 +153,8 @@ describe("scim api", () => {
         schemas: ["urn:ietf:params:scim:schemas:core:2.0:PatchOp"],
         Operations: [
           { op: "replace", path: "active", value: true },
+          { op: "add", path: "roles", value: [{ value: "Task Manager" }] },
+          { op: "remove", path: "roles", value: [{ value: "User" }] },
           { op: "replace", path: "roles", value: [{ value: "User" }] }
         ]
       })
@@ -143,9 +168,27 @@ describe("scim api", () => {
       body: JSON.stringify({ displayName: "Engineering", description: "IdP Engineering" })
     });
     expect(group.status).toBe(201);
-    await expect(group.json()).resolves.toMatchObject({ id: "Engineering", displayName: "Engineering" });
+    await expect(group.json()).resolves.toMatchObject({
+      schemas: ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+      id: "group:Engineering",
+      displayName: "Engineering",
+      roles: ["Engineering"],
+      members: []
+    });
+    const mappingEventsAfterCreate = await services.events.readStream(scimGroupMappingsStream("acme"));
+    expect(mappingEventsAfterCreate).toHaveLength(1);
 
-    const membersAdded = await app.request("/scim/v2/Groups/Engineering", {
+    const groupReplay = await app.request("/scim/v2/Groups", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ displayName: "Engineering", description: "IdP Engineering" })
+    });
+    expect(groupReplay.status).toBe(201);
+    const mappingEventsAfterReplay = await services.events.readStream(scimGroupMappingsStream("acme"));
+    expect(mappingEventsAfterReplay).toHaveLength(1);
+    await expect(groupReplay.json()).resolves.toMatchObject({ id: "group:Engineering" });
+
+    const membersAdded = await app.request("/scim/v2/Groups/group%3AEngineering", {
       method: "PATCH",
       headers,
       body: JSON.stringify({
@@ -156,8 +199,12 @@ describe("scim api", () => {
     expect(membersAdded.status).toBe(200);
     const userAfterMembership = await app.request("/scim/v2/Users/ada@example.com", { headers });
     await expect(userAfterMembership.json()).resolves.toMatchObject({ roles: ["Engineering", "User"] });
+    const groupAfterMembership = await app.request("/scim/v2/Groups/group%3AEngineering", { headers });
+    await expect(groupAfterMembership.json()).resolves.toMatchObject({
+      members: [{ value: "ada@example.com", display: "ada@example.com" }]
+    });
 
-    const membersRemoved = await app.request("/scim/v2/Groups/Engineering", {
+    const membersRemoved = await app.request("/scim/v2/Groups/group%3AEngineering", {
       method: "PATCH",
       headers,
       body: JSON.stringify({
@@ -168,6 +215,8 @@ describe("scim api", () => {
     expect(membersRemoved.status).toBe(200);
     const userAfterRemoval = await app.request("/scim/v2/Users/ada@example.com", { headers });
     await expect(userAfterRemoval.json()).resolves.toMatchObject({ roles: ["User"] });
+    const groupAfterRemoval = await app.request("/scim/v2/Groups/group%3AEngineering", { headers });
+    await expect(groupAfterRemoval.json()).resolves.toMatchObject({ members: [] });
 
     const discovery = await app.request("/scim/v2/ServiceProviderConfig", { headers });
     expect(discovery.status).toBe(200);
@@ -181,10 +230,16 @@ describe("scim api", () => {
     const afterRevocation = await app.request("/scim/v2/Users", { headers });
     expect(afterRevocation.status).toBe(403);
     await expect(afterRevocation.json()).resolves.toMatchObject({ status: "403" });
+
+    const tokenAudit = await services.events.readStream(scimTokenAuditStream("acme"));
+    expect(tokenAudit.map((event) => event.payload.kind)).toEqual([
+      "ScimTokenIssued",
+      "ScimTokenRevoked"
+    ]);
   });
 
-  it("filters and paginates users", async () => {
-    const { app } = makeScimApp();
+  it("validates roles, resolves external ids, rejects conflicts, filters, and paginates users", async () => {
+    const { app } = await makeScimApp();
     const token = await issueToken(app);
     const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
     const createUsers = async (userName: string, externalId: string) => {
@@ -194,8 +249,51 @@ describe("scim api", () => {
         body: JSON.stringify({ userName, externalId })
       });
     };
+    const invalidRole = await app.request("/scim/v2/Users", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ userName: "missing-role@example.com", externalId: "missing-role", roles: [{ value: "Missing" }] })
+    });
+    expect(invalidRole.status).toBe(422);
+    await expect(invalidRole.json()).resolves.toMatchObject({
+      status: "422",
+      detail: "Validation failed"
+    });
+
     await createUsers("ada@example.com", "ada-id");
     await createUsers("grace@example.com", "grace-id");
+    await createUsers("bob@example.com", "bob-id");
+
+    const duplicateUser = await app.request("/scim/v2/Users", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ userName: "ada@example.com", externalId: "another-ada" })
+    });
+    expect(duplicateUser.status).toBe(409);
+    const duplicateExternalId = await app.request("/scim/v2/Users", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ userName: "duplicate@example.com", externalId: "ada-id" })
+    });
+    expect(duplicateExternalId.status).toBe(409);
+
+    const conflictingExternalId = await app.request("/scim/v2/Users/ada@example.com", {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        schemas: ["urn:ietf:params:scim:schemas:core:2.0:PatchOp"],
+        Operations: [{ op: "replace", path: "externalId", value: "bob-id" }]
+      })
+    });
+    expect(conflictingExternalId.status).toBe(409);
+
+    const byExternalId = await app.request("/scim/v2/Users/grace-id", { headers });
+    expect(byExternalId.status).toBe(200);
+    await expect(byExternalId.json()).resolves.toMatchObject({
+      id: "grace@example.com",
+      userName: "grace@example.com",
+      externalId: "grace-id"
+    });
 
     const filtered = await app.request("/scim/v2/Users?filter=externalId%20eq%20%22grace-id%22", { headers });
     expect(filtered.status).toBe(200);
@@ -204,18 +302,21 @@ describe("scim api", () => {
       Resources: [{ userName: "grace@example.com", externalId: "grace-id" }]
     });
 
+    const unsupportedFilter = await app.request("/scim/v2/Users?filter=unknown%20eq%20%22x%22", { headers });
+    expect(unsupportedFilter.status).toBe(400);
+
     const paged = await app.request("/scim/v2/Users?startIndex=2&count=1", { headers });
     expect(paged.status).toBe(200);
     await expect(paged.json()).resolves.toMatchObject({
-      totalResults: 2,
+      totalResults: 3,
       startIndex: 2,
       itemsPerPage: 1,
-      Resources: [{ userName: "grace@example.com" }]
+      Resources: [{ userName: "bob@example.com" }]
     });
   });
 });
 
-function makeScimApp() {
+async function makeScimApp() {
   const services = createServices(["user-event-1", "user-event-2", "user-event-3", "user-event-4", "user-event-5"]);
   const userAccounts = new UserAccountService({
     events: services.events,
@@ -229,27 +330,51 @@ function makeScimApp() {
   });
   const roles = new RoleService({
     events: services.events,
-    ids: deterministicIds(["role-event-1", "role-event-2", "role-event-3", "role-event-4", "role-event-5"]),
+    ids: deterministicIds([
+      "role-event-1", "role-event-2", "role-event-3", "role-event-4",
+      "role-event-5", "role-event-6", "role-event-7", "role-event-8"
+    ]),
     clock: fixedClock(now)
   });
-  const scim = new ScimService({ users: userAccounts, roles });
+  const tenantAdmin = {
+    id: "admin@example.com",
+    roles: [SYSTEM_MANAGER_ROLE],
+    tenantId: "acme"
+  };
+  await roles.create({ actor: tenantAdmin, role: "User", tenantId: "acme" });
+  await roles.create({ actor: tenantAdmin, role: "Task Manager", tenantId: "acme" });
+  await roles.create({ actor: tenantAdmin, role: "Engineering", tenantId: "acme" });
+  await new RoleCatalogUserRoleValidator({ events: services.events }).validateRoles({ tenantId: "acme", roles: ["User"] });
+  const scim = new ScimService({
+    users: userAccounts,
+    roles,
+    mappings: new ScimGroupMappingService({
+      events: services.events,
+      ids: deterministicIds(["scim-group-event-1", "scim-group-event-2", "scim-group-event-3", "scim-group-event-4"]),
+      clock: fixedClock(now)
+    }),
+    roleValidator: new RoleCatalogUserRoleValidator({ events: services.events })
+  });
   const tokens = new ScimTokenService({
     tokens: new InMemoryScimTokenStore(),
     tokenSecrets: deterministicPasswords(),
-    ids: deterministicIds(["token-1", "secret-1", "token-2", "secret-2"]),
+    ids: deterministicIds(["token-1", "secret-1", "audit-event-1", "token-2", "secret-2", "audit-event-2"]),
+    events: services.events,
     clock: fixedClock(now)
   });
   const adminActor: ActorResolver = unsafeHeaderActorResolver;
   const app = createScimApi({
     scim,
     actor: (request) => tokens.actorFromBearer(request),
-    tokenActor: adminActor,
-    tokens
+    tokenManagement: {
+      tokens,
+      actor: adminActor
+    }
   });
   return { app, services, userAccounts, roles, scim, tokens };
 }
 
-async function issueToken(app: ReturnType<typeof makeScimApp>["app"]): Promise<string> {
+async function issueToken(app: Awaited<ReturnType<typeof makeScimApp>>["app"]): Promise<string> {
   const response = await app.request("/api/scim/tokens", {
     method: "POST",
     headers: adminHeaders,

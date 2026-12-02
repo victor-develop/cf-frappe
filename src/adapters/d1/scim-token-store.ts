@@ -81,19 +81,21 @@ export class D1ScimTokenStore implements ScimTokenStore {
       .run();
   }
 
-  async touchLastUsed(options: {
+  async touchActive(options: {
     readonly tenantId: string;
     readonly tokenId: string;
     readonly usedAt: string;
-  }): Promise<void> {
-    await this.db
+  }): Promise<boolean> {
+    const result = await this.db
       .prepare(
         `UPDATE ${D1_SCIM_TOKENS_TABLE}
          SET last_used_at = ?
-         WHERE tenant_id = ? AND token_id = ? AND revoked_at IS NULL`
+         WHERE tenant_id = ? AND token_id = ? AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?)`
       )
-      .bind(options.usedAt, options.tenantId, options.tokenId)
+      .bind(options.usedAt, options.tenantId, options.tokenId, options.usedAt)
       .run();
+    return Number(result.meta?.changes ?? 0) === 1;
   }
 }
 

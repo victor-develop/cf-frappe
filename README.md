@@ -285,7 +285,7 @@ The repository currently passes:
 - `npm run build`
 - `npm run check`
 
-Current verification: `321` Vitest files and `4163` tests passing. The architecture-critical coverage gate reports `96.53%` branch coverage. A separate naming-reliability gate enforces at least `93%` branch coverage for every naming-critical file and currently reports `97.06%` overall; the full-source baseline is `82.52%` branch coverage and is reported separately.
+Current verification: `321` Vitest files and `4170` tests passing. The architecture-critical coverage gate reports `96.53%` branch coverage. A separate naming-reliability gate enforces at least `93%` branch coverage for every naming-critical file and currently reports `97.06%` overall; the full-source baseline is `82.52%` branch coverage and is reported separately.
 
 ### TODO
 

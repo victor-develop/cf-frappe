@@ -3,6 +3,8 @@ import { DEFAULT_TENANT_ID, SYSTEM_MANAGER_ROLE, type Actor, type TenantId } fro
 import { systemClock, type Clock } from "../ports/clock.js";
 import { cryptoIdGenerator, type IdGenerator } from "../ports/id-generator.js";
 import type { PasswordHasher } from "../ports/password-hasher.js";
+import type { EventStore } from "../ports/event-store.js";
+import { appendScimTokenAuditEvent } from "./scim-token-events.js";
 import type { ScimTokenRecord, ScimTokenStore } from "../ports/scim-token-store.js";
 
 export const MAX_SCIM_TOKEN_EXPIRY_SECONDS = 31_536_000;
@@ -10,6 +12,7 @@ export const MAX_SCIM_TOKEN_EXPIRY_SECONDS = 31_536_000;
 export interface ScimTokenServiceOptions {
   readonly tokens: ScimTokenStore;
   readonly tokenSecrets: PasswordHasher;
+  readonly events?: EventStore;
   readonly ids?: IdGenerator;
   readonly clock?: Clock;
   readonly adminRoles?: readonly string[];
@@ -39,6 +42,7 @@ export interface ScimToken {
 
 export class ScimTokenService {
   private readonly tokens: ScimTokenStore;
+  private readonly events: EventStore | undefined;
   private readonly tokenSecrets: PasswordHasher;
   private readonly ids: IdGenerator;
   private readonly clock: Clock;
@@ -46,6 +50,7 @@ export class ScimTokenService {
 
   constructor(options: ScimTokenServiceOptions) {
     this.tokens = options.tokens;
+    this.events = options.events;
     this.tokenSecrets = options.tokenSecrets;
     this.ids = options.ids ?? cryptoIdGenerator;
     this.clock = options.clock ?? systemClock;
@@ -72,6 +77,20 @@ export class ScimTokenService {
         : { expiresAt: scimTokenExpiresAt(createdAt, command.expiresInSeconds) })
     };
     await this.tokens.put(record);
+    if (this.events !== undefined) {
+      await appendScimTokenAuditEvent(this.events, {
+        tenantId,
+        actor: command.actor,
+        ids: this.ids,
+        clock: this.clock,
+        payload: {
+          kind: "ScimTokenIssued",
+          tokenId,
+          name,
+          ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt })
+        }
+      });
+    }
     return { token, record: publicScimToken(record) };
   }
 
@@ -91,6 +110,18 @@ export class ScimTokenService {
     }
     const revokedAt = this.clock.now();
     await this.tokens.revoke({ tenantId: resolvedTenantId, tokenId: id, revokedAt });
+    if (this.events !== undefined) {
+      await appendScimTokenAuditEvent(this.events, {
+        tenantId: resolvedTenantId,
+        actor,
+        ids: this.ids,
+        clock: this.clock,
+        payload: {
+          kind: "ScimTokenRevoked",
+          tokenId: id
+        }
+      });
+    }
     return publicScimToken({ ...record, revokedAt: record.revokedAt ?? revokedAt });
   }
 
@@ -111,7 +142,14 @@ export class ScimTokenService {
     ) {
       throw permissionDenied("SCIM bearer token is no longer active");
     }
-    await this.tokens.touchLastUsed({ tenantId: record.tenantId, tokenId: record.tokenId, usedAt: now });
+    const stillActive = await this.tokens.touchActive({
+      tenantId: record.tenantId,
+      tokenId: record.tokenId,
+      usedAt: now
+    });
+    if (!stillActive) {
+      throw permissionDenied("SCIM bearer token is no longer active");
+    }
     return {
       id: `scim:${record.tokenId}`,
       roles: [SYSTEM_MANAGER_ROLE],

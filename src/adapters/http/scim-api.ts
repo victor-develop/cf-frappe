@@ -20,8 +20,10 @@ import type { ScimTokenService } from "../../application/scim-token-service.js";
 export interface ScimApiOptions {
   readonly scim: ScimService;
   readonly actor: ActorResolver;
-  readonly tokens?: ScimTokenService;
-  readonly tokenActor?: ActorResolver;
+  readonly tokenManagement?: {
+    readonly tokens: ScimTokenService;
+    readonly actor: ActorResolver;
+  };
   readonly maxJsonBytes?: number;
 }
 
@@ -89,7 +91,7 @@ export function createScimApi(options: ScimApiOptions): Hono {
       page,
       location: (userId) => scimLocation(c.req.url, "Users", userId)
     });
-    return c.json(scimListResponse(list.users, page.startIndex, list.users.length + page.startIndex - 1));
+    return c.json(scimListResponse(list.users, page.startIndex, list.totalResults));
   });
 
   app.get("/scim/v2/Users/:userId", async (c) => {
@@ -158,13 +160,13 @@ export function createScimApi(options: ScimApiOptions): Hono {
   app.get("/scim/v2/Groups", async (c) => {
     const actor = await options.actor(c.req.raw);
     const page = parseScimListOptions(c.req.raw.url ? new URL(c.req.raw.url).searchParams : new URLSearchParams());
-    const groups = await options.scim.listGroups({
+    const list = await options.scim.listGroups({
       actor,
       ...tenantArgument(c),
       page,
       location: (groupId) => scimLocation(c.req.url, "Groups", groupId)
     });
-    return c.json(scimListResponse(groups, page.startIndex, groups.length + page.startIndex - 1));
+    return c.json(scimListResponse(list.groups, page.startIndex, list.totalResults));
   });
 
   app.get("/scim/v2/Groups/:groupId", async (c) => {
@@ -217,18 +219,19 @@ export function createScimApi(options: ScimApiOptions): Hono {
     return c.body(null, 204);
   });
 
-  if (options.tokens !== undefined) {
-    const tokenActor = options.tokenActor ?? options.actor;
+  if (options.tokenManagement !== undefined) {
+    const tokenManagement = options.tokenManagement;
+    const tokenActor = options.tokenManagement.actor;
     app.get("/api/scim/tokens", async (c) => {
       const actor = await tokenActor(c.req.raw);
-      const data = await options.tokens!.list(actor, c.req.query("tenant"));
+      const data = await tokenManagement.tokens.list(actor, c.req.query("tenant"));
       return c.json({ data });
     });
 
     app.post("/api/scim/tokens", async (c) => {
       const actor = await tokenActor(c.req.raw);
       const body = await readJsonObject(c.req.raw, { maxJsonBytes });
-      const result = await options.tokens!.issue({
+      const result = await tokenManagement.tokens.issue({
         actor,
         name: requiredString(body.name, "name"),
         ...(body.tenantId === undefined ? {} : { tenantId: requiredString(body.tenantId, "tenantId") }),
@@ -239,7 +242,7 @@ export function createScimApi(options: ScimApiOptions): Hono {
 
     app.post("/api/scim/tokens/:tokenId/revoke", async (c) => {
       const actor = await tokenActor(c.req.raw);
-      const data = await options.tokens!.revoke(
+      const data = await tokenManagement.tokens.revoke(
         actor,
         c.req.param("tokenId"),
         c.req.query("tenant")
@@ -299,8 +302,20 @@ function serviceProviderConfig() {
 
 function resourceTypes() {
   return [
-    { id: "User", endpoint: "/Users", schema: SCIM_USER_SCHEMA },
-    { id: "Group", endpoint: "/Groups", schema: SCIM_GROUP_SCHEMA }
+    {
+      schemas: ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
+      id: "User",
+      endpoint: "/Users",
+      schema: SCIM_USER_SCHEMA,
+      meta: { resourceType: "ResourceType" }
+    },
+    {
+      schemas: ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
+      id: "Group",
+      endpoint: "/Groups",
+      schema: SCIM_GROUP_SCHEMA,
+      meta: { resourceType: "ResourceType" }
+    }
   ];
 }
 
@@ -313,7 +328,18 @@ function schemas() {
       attributes: [
         scimAttribute("userName", "string", true, "uniqueness" in {} ? "server" : "server"),
         scimAttribute("externalId", "string", false, "uniqueness" in {} ? "none" : "none"),
-        scimAttribute("email", "string", false, "none"),
+        {
+          name: "emails",
+          type: "complex",
+          multiValued: true,
+          required: false,
+          mutability: "readWrite",
+          returned: "default",
+          subAttributes: [
+            scimSubAttribute("value", "string"),
+            scimSubAttribute("primary", "boolean")
+          ]
+        },
         { name: "roles", type: "complex", multiValued: true, required: false, mutability: "readWrite", returned: "default", subAttributes: [scimSubAttribute("value", "string")] },
         scimAttribute("active", "boolean", false, "none")
       ]
@@ -324,6 +350,7 @@ function schemas() {
       description: "cf-frappe role catalog entry",
       attributes: [
         scimAttribute("displayName", "string", true, "none"),
+        scimAttribute("description", "string", false, "none"),
         scimAttribute("description", "string", false, "none"),
         scimAttribute("active", "boolean", false, "none"),
         { name: "members", type: "complex", multiValued: true, required: false, mutability: "readWrite", returned: "default", subAttributes: [scimSubAttribute("value", "string"), scimSubAttribute("display", "string")] }

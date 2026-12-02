@@ -34,15 +34,16 @@ export class InMemoryScimTokenStore implements ScimTokenStore {
     });
   }
 
-  async touchLastUsed(options: {
+  async touchActive(options: {
     readonly tenantId: string;
     readonly tokenId: string;
     readonly usedAt: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     const record = this.records.get(options.tokenId);
-    if (record === undefined || record.tenantId !== options.tenantId) {
-      return;
+    if (record === undefined || record.tenantId !== options.tenantId || record.revokedAt !== undefined) {
+      return false;
     }
     this.records.set(options.tokenId, { ...record, lastUsedAt: options.usedAt });
+    return true;
   }
 }

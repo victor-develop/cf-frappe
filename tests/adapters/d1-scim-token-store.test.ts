@@ -22,10 +22,33 @@ describe("D1ScimTokenStore", () => {
       revokedAt: "2026-01-02T00:00:00.000Z"
     });
 
-    await store.touchLastUsed({ tenantId: "other", tokenId: "token-other", usedAt: "2026-01-03T00:00:00.000Z" });
+    await store.touchActive({ tenantId: "other", tokenId: "token-other", usedAt: "2026-01-03T00:00:00.000Z" });
     await expect(store.get("token-other")).resolves.toMatchObject({
       lastUsedAt: "2026-01-03T00:00:00.000Z"
     });
+  });
+
+  it("rejects active-token touches when the token is revoked or expired", async () => {
+    const d1 = createTestD1({ schema: frameworkSchema() });
+    const store = new D1ScimTokenStore(d1.database);
+    await store.put({ ...record("acme", "token-expired"), expiresAt: "2025-12-31T23:59:59.000Z" });
+    await store.put({ ...record("acme", "token-revoked"), revokedAt: "2025-12-31T23:59:59.000Z" });
+
+    await expect(store.touchActive({
+      tenantId: "acme",
+      tokenId: "token-expired",
+      usedAt: "2026-01-01T00:00:00.000Z"
+    })).resolves.toBe(false);
+    await expect(store.touchActive({
+      tenantId: "acme",
+      tokenId: "token-revoked",
+      usedAt: "2026-01-01T00:00:00.000Z"
+    })).resolves.toBe(false);
+    await expect(store.touchActive({
+      tenantId: "acme",
+      tokenId: "token-missing",
+      usedAt: "2026-01-01T00:00:00.000Z"
+    })).resolves.toBe(false);
   });
 });
 

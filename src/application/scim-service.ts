@@ -1,9 +1,11 @@
-import { conflict, notFound } from "../core/errors.js";
-import type { RoleRecord } from "../core/roles.js";
-import type { Actor, DocumentData } from "../core/types.js";
+import { badRequest, conflict, notFound, validationFailed } from "../core/errors.js";
+import type { Actor, DocumentData, ValidationIssue } from "../core/types.js";
 import type { UserAccount } from "../core/user-accounts.js";
 import type { UserAccountService } from "./user-account-service.js";
 import type { RoleService } from "./role-service.js";
+import type { ScimGroupMappingService } from "./scim-group-mapping-service.js";
+import type { ScimGroupMappingRecord } from "./scim-group-events.js";
+import type { UserRoleValidator } from "./user-role-validator.js";
 import {
   applyScimUserPatch,
   parseScimGroup,
@@ -12,12 +14,17 @@ import {
   parseScimPatch,
   scimExternalId,
   scimUserFilterMatches,
+  scimGroupFilterMatches,
   scimGroupResource,
   scimUserResource,
-  type ScimUserResource,
+  type ScimGroupMember,
+  type ScimGroupPatch,
   type ScimGroupResource,
-  type ScimUserWrite,
-  type ScimListOptions
+  type ScimGroupWrite,
+  type ScimListOptions,
+  type ScimUserPatch,
+  type ScimUserResource,
+  type ScimUserWrite
 } from "./scim-policy.js";
 import { normalizeRequiredScimText } from "./scim-token-service.js";
 
@@ -25,21 +32,39 @@ export const SCIM_PROVIDER = "scim";
 
 export interface ScimServiceOptions {
   readonly users: UserAccountService;
-  readonly roles?: RoleService;
+  readonly roles: RoleService;
+  readonly mappings: ScimGroupMappingService;
+  readonly roleValidator: UserRoleValidator;
 }
 
 export interface ScimUserList {
   readonly tenantId: string;
+  readonly totalResults: number;
   readonly users: readonly ScimUserResource[];
+}
+
+export interface ScimGroupList {
+  readonly totalResults: number;
+  readonly groups: readonly ScimGroupResource[];
+}
+
+interface ScimMembershipChange {
+  readonly userId: string;
+  readonly expectedVersion: number;
+  readonly roles: readonly string[];
 }
 
 export class ScimService {
   private readonly users: UserAccountService;
-  private readonly roles: RoleService | undefined;
+  private readonly roles: RoleService;
+  private readonly mappings: ScimGroupMappingService;
+  private readonly roleValidator: UserRoleValidator;
 
   constructor(options: ScimServiceOptions) {
     this.users = options.users;
     this.roles = options.roles;
+    this.mappings = options.mappings;
+    this.roleValidator = options.roleValidator;
   }
 
   async createUser(options: {
@@ -51,19 +76,22 @@ export class ScimService {
   }): Promise<ScimUserResource> {
     const write = parseScimUser(options.resource);
     const externalId = externalIdForWrite(write);
-    const userId = write.userId ?? (externalId === undefined ? undefined : `scim:${externalId}`);
+    const userId = write.userName ?? externalId;
     if (userId === undefined) {
       throw conflict("SCIM user requires userName or externalId");
     }
-    await this.ensureExternalIdAvailable(options.actor, externalId, userId, options.tenantId);
-    const syncedAccount = await this.syncAccount(options.actor, {
+    const tenantId = await this.resolveTenantId(options.actor, options.tenantId);
+    await this.ensureUserAvailable(options.actor, userId, externalId, tenantId);
+    const roles = write.roles ?? ["User"];
+    await this.validateRoles(options.actor, tenantId, roles);
+    const account = await this.syncAccount(options.actor, {
       userId,
-      roles: write.roles ?? ["User"],
+      roles,
       ...(write.email === undefined ? {} : { email: write.email }),
       ...(externalId === undefined ? {} : { externalId }),
       active: write.active ?? true
     }, options.tenantId, options.metadata);
-    return scimUserResource(syncedAccount, scimExternalId(syncedAccount, externalId), options.location);
+    return scimUserResource(account, scimExternalId(account, externalId), options.location);
   }
 
   async getUser(options: {
@@ -72,7 +100,7 @@ export class ScimService {
     readonly tenantId?: string;
     readonly location: string;
   }): Promise<ScimUserResource> {
-    const account = await this.existingAccount(options.actor, options.userId, options.tenantId);
+    const account = await this.findAccount(options.actor, options.userId, options.tenantId);
     return scimUserResource(account, scimExternalId(account), options.location);
   }
 
@@ -89,7 +117,7 @@ export class ScimService {
       .filter((resource) => scimUserFilterMatches(resource, options.filter));
     const offset = Math.min(options.page.startIndex - 1, resources.length);
     const users = resources.slice(offset, offset + options.page.count);
-    return { tenantId: list.tenantId, users };
+    return { tenantId: list.tenantId, totalResults: resources.length, users };
   }
 
   async replaceUser(options: {
@@ -107,21 +135,26 @@ export class ScimService {
       currentState === undefined ? undefined : scimExternalId(currentState)
     );
     if (currentState === undefined) {
-      const userId = write.userId ?? `scim:${externalId ?? options.userId}`;
-      await this.ensureExternalIdAvailable(options.actor, externalId, userId, options.tenantId);
+      const userId = write.userName ?? externalId ?? options.userId;
+      await this.ensureUserAvailable(options.actor, userId, externalId, options.tenantId);
+      const roles = write.roles ?? ["User"];
+      await this.validateRoles(options.actor, options.tenantId, roles);
       const account = await this.syncAccount(options.actor, {
         userId,
-        roles: write.roles ?? ["User"],
+        roles,
         ...(write.email === undefined ? {} : { email: write.email }),
         ...(externalId === undefined ? {} : { externalId }),
         active: write.active ?? true
       }, options.tenantId, options.metadata);
       return scimUserResource(account, scimExternalId(account, externalId), options.location);
     }
+    await this.ensureUserNameImmutable(write, currentState);
     await this.ensureExternalIdAvailable(options.actor, externalId, currentState.userId, options.tenantId);
+    const roles = write.roles ?? currentState.roles;
+    await this.validateRoles(options.actor, options.tenantId, roles);
     const syncedAccount = await this.syncAccount(options.actor, {
       userId: currentState.userId,
-      roles: write.roles ?? currentState.roles,
+      roles,
       ...(write.email === undefined ? {} : { email: write.email }),
       ...(externalId === undefined ? {} : { externalId })
     }, options.tenantId, options.metadata);
@@ -145,12 +178,16 @@ export class ScimService {
     readonly metadata?: DocumentData;
   }): Promise<ScimUserResource> {
     const patches = parseScimPatch(options.patch);
-    const current = await this.existingAccount(options.actor, options.userId, options.tenantId);
+    const current = await this.findAccount(options.actor, options.userId, options.tenantId);
     const currentResource = scimUserResource(current, scimExternalId(current), options.location);
     const write = applyScimUserPatch(currentResource, patches);
+    await this.ensureUserNameImmutable(write, current);
+    await this.ensureExternalIdAvailable(options.actor, write.externalId, current.userId, options.tenantId);
+    const roles = write.roles ?? current.roles;
+    await this.validateRoles(options.actor, options.tenantId, roles);
     const syncedAccount = await this.syncAccount(options.actor, {
-      userId: write.userId ?? current.userId,
-      ...(write.roles === undefined ? {} : { roles: write.roles }),
+      userId: current.userId,
+      ...(roles === undefined ? {} : { roles }),
       ...(write.email === undefined ? {} : { email: write.email }),
       ...(write.externalId === undefined ? {} : { externalId: write.externalId })
     }, options.tenantId, options.metadata);
@@ -171,10 +208,10 @@ export class ScimService {
     readonly tenantId?: string;
     readonly metadata?: DocumentData;
   }): Promise<void> {
-    await this.existingAccount(options.actor, options.userId, options.tenantId);
+    const account = await this.findAccount(options.actor, options.userId, options.tenantId);
     await this.users.disable({
       actor: options.actor,
-      userId: options.userId,
+      userId: account.userId,
       ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
       ...(options.metadata === undefined ? {} : { metadata: options.metadata })
     });
@@ -187,19 +224,25 @@ export class ScimService {
     readonly location: string;
     readonly metadata?: DocumentData;
   }): Promise<ScimGroupResource> {
-    const roleService = this.requiredRoleService();
     const write = parseScimGroup(options.resource);
     const displayName = normalizeRequiredScimText(write.displayName, "SCIM group displayName");
-    await roleService.create({
+    const groupId = scimGroupId(displayName);
+    const existing = await this.optionalGroup(options.actor, groupId, options.tenantId);
+    if (existing !== undefined) {
+      return this.groupResource(existing, options.actor, options.tenantId, options.location);
+    }
+    const roles = write.roles ?? [displayName];
+    await this.validateRoles(options.actor, options.tenantId, roles);
+    const mapping = await this.mappings.create({
       actor: options.actor,
-      role: displayName,
+      groupId,
+      displayName,
       ...(write.description === undefined ? {} : { description: write.description }),
-      ...(write.enabled === undefined ? {} : { enabled: write.enabled }),
+      roles,
       ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
       ...(options.metadata === undefined ? {} : { metadata: options.metadata })
     });
-    const role = await this.getRole(displayName, options.actor, options.tenantId);
-    return scimGroupResource(role, options.location);
+    return this.groupResource(mapping, options.actor, options.tenantId, options.location);
   }
 
   async getGroup(options: {
@@ -208,22 +251,35 @@ export class ScimService {
     readonly tenantId?: string;
     readonly location: string;
   }): Promise<ScimGroupResource> {
-    const role = await this.getRole(options.groupId, options.actor, options.tenantId);
-    return scimGroupResource(role, options.location);
+    const mapping = await this.mappings.get(options.actor, options.groupId, options.tenantId);
+    return this.groupResource(mapping, options.actor, options.tenantId, options.location);
   }
 
   async listGroups(options: {
     readonly actor: Actor;
     readonly tenantId?: string;
+    readonly filter?: string;
     readonly page: ScimListOptions;
     readonly location: (groupId: string) => string;
-  }): Promise<readonly ScimGroupResource[]> {
-    const roles = this.requiredRoleService();
-    const state = await roles.list(options.actor, options.tenantId);
-    const offset = Math.min(options.page.startIndex - 1, state.roles.length);
-    return state.roles
-      .slice(offset, offset + options.page.count)
-      .map((role) => scimGroupResource(role, options.location(role.name)));
+  }): Promise<ScimGroupList> {
+    const state = await this.mappings.list(options.actor, options.tenantId);
+    const accounts = (await this.users.list(options.actor, options.tenantId)).accounts;
+    const resources: ScimGroupResource[] = [];
+    for (const mapping of state.groups) {
+      const resource = await this.groupResource(
+        mapping,
+        options.actor,
+        options.tenantId,
+        options.location(mapping.groupId),
+        accounts
+      );
+      if (scimGroupFilterMatches(resource, options.filter)) {
+        resources.push(resource);
+      }
+    }
+    const offset = Math.min(options.page.startIndex - 1, resources.length);
+    const groups = resources.slice(offset, offset + options.page.count);
+    return { totalResults: resources.length, groups };
   }
 
   async replaceGroup(options: {
@@ -235,26 +291,33 @@ export class ScimService {
     readonly metadata?: DocumentData;
   }): Promise<ScimGroupResource> {
     const write = parseScimGroup(options.resource);
-    const roleService = this.requiredRoleService();
-    if (write.description !== undefined) {
-      await roleService.changeDescription({
-        actor: options.actor,
-        role: options.groupId,
-        description: write.description,
-        ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
-        ...(options.metadata === undefined ? {} : { metadata: options.metadata })
-      });
+    const mapping = await this.mappings.get(options.actor, options.groupId, options.tenantId);
+    const roles = write.roles ?? mapping.roles;
+    if (write.roles !== undefined) {
+      await this.validateRoles(options.actor, options.tenantId, roles);
     }
-    if (write.enabled !== undefined) {
-      await (write.enabled ? roleService.enable.bind(roleService) : roleService.disable.bind(roleService))({
-        actor: options.actor,
-        role: options.groupId,
-        ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
-        ...(options.metadata === undefined ? {} : { metadata: options.metadata })
-      });
-    }
-    const role = await this.getRole(options.groupId, options.actor, options.tenantId);
-    return scimGroupResource(role, options.location);
+    const currentMembers = await this.groupMembers(mapping, await this.accounts(options.actor, options.tenantId));
+    const membership = await this.planMembership({
+      actor: options.actor,
+      mapping: { ...mapping, roles },
+      currentMembers,
+      addMembers: [],
+      removeMembers: [],
+      ...(write.members === undefined ? {} : { replaceMembers: write.members }),
+      ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId })
+    });
+    const updated = await this.mappings.update({
+      actor: options.actor,
+      groupId: mapping.groupId,
+      ...(write.displayName === undefined ? {} : { displayName: write.displayName }),
+      ...(write.description === undefined ? {} : { description: write.description }),
+      ...(write.roles === undefined ? {} : { roles: write.roles }),
+      ...(write.enabled === undefined ? {} : { enabled: write.enabled }),
+      ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata })
+    });
+    await this.applyMembership(options.actor, membership, options.metadata);
+    return this.groupResource(updated, options.actor, options.tenantId, options.location);
   }
 
   async patchGroup(options: {
@@ -265,49 +328,35 @@ export class ScimService {
     readonly location: string;
     readonly metadata?: DocumentData;
   }): Promise<ScimGroupResource> {
-    const role = await this.getRole(options.groupId, options.actor, options.tenantId);
-    const current = scimGroupResource(role, options.location);
+    const mapping = await this.mappings.get(options.actor, options.groupId, options.tenantId);
+    const current = await this.groupResource(mapping, options.actor, options.tenantId, options.location);
     const patch = parseScimGroupPatch(current, options.patch);
-    const roleService = this.requiredRoleService();
-    if (patch.description !== undefined) {
-      await roleService.changeDescription({
-        actor: options.actor,
-        role: options.groupId,
-        description: patch.description,
-        ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
-        ...(options.metadata === undefined ? {} : { metadata: options.metadata })
-      });
+    const roles = patch.roles ?? mapping.roles;
+    if (patch.roles !== undefined) {
+      await this.validateRoles(options.actor, options.tenantId, roles);
     }
-    if (patch.enabled !== undefined) {
-      await (patch.enabled ? roleService.enable.bind(roleService) : roleService.disable.bind(roleService))({
-        actor: options.actor,
-        role: options.groupId,
-        ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
-        ...(options.metadata === undefined ? {} : { metadata: options.metadata })
-      });
-    }
-    for (const userId of patch.addMembers) {
-      const account = await this.existingAccount(options.actor, userId, options.tenantId);
-      await this.users.changeRoles({
-        actor: options.actor,
-        userId: account.userId,
-        roles: [...new Set([...account.roles, options.groupId])],
-        ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
-        ...(options.metadata === undefined ? {} : { metadata: options.metadata })
-      });
-    }
-    for (const userId of patch.removeMembers) {
-      const account = await this.existingAccount(options.actor, userId, options.tenantId);
-      await this.users.changeRoles({
-        actor: options.actor,
-        userId: account.userId,
-        roles: account.roles.filter((roleName) => roleName !== options.groupId),
-        ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
-        ...(options.metadata === undefined ? {} : { metadata: options.metadata })
-      });
-    }
-    const updated = await this.getRole(options.groupId, options.actor, options.tenantId);
-    return scimGroupResource(updated, options.location);
+    const currentMembers = await this.groupMembers(mapping, await this.accounts(options.actor, options.tenantId));
+    const membership = await this.planMembership({
+      actor: options.actor,
+      mapping: { ...mapping, roles },
+      currentMembers,
+      addMembers: patch.addMembers,
+      removeMembers: patch.removeMembers,
+      ...(patch.replaceMembers === undefined ? {} : { replaceMembers: patch.replaceMembers }),
+      ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId })
+    });
+    const updated = await this.mappings.update({
+      actor: options.actor,
+      groupId: mapping.groupId,
+      ...(patch.displayName === undefined ? {} : { displayName: patch.displayName }),
+      ...(patch.description === undefined ? {} : { description: patch.description }),
+      ...(patch.roles === undefined ? {} : { roles: patch.roles }),
+      ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
+      ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata })
+    });
+    await this.applyMembership(options.actor, membership, options.metadata);
+    return this.groupResource(updated, options.actor, options.tenantId, options.location);
   }
 
   async deleteGroup(options: {
@@ -316,28 +365,206 @@ export class ScimService {
     readonly tenantId?: string;
     readonly metadata?: DocumentData;
   }): Promise<void> {
-    await this.getRole(options.groupId, options.actor, options.tenantId);
-    await this.requiredRoleService().disable({
-      actor: options.actor,
-      role: options.groupId,
-      ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
-      ...(options.metadata === undefined ? {} : { metadata: options.metadata })
-    });
-  }
-
-  private requiredRoleService(): RoleService {
-    if (this.roles === undefined) {
-      throw notFound("Role catalog is not enabled");
+    const mapping = await this.mappings.get(options.actor, options.groupId, options.tenantId);
+    if (mapping.enabled) {
+      await this.mappings.update({
+        actor: options.actor,
+        groupId: mapping.groupId,
+        enabled: false,
+        ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
+        ...(options.metadata === undefined ? {} : { metadata: options.metadata })
+      });
     }
-    return this.roles;
   }
 
-  private async existingAccount(
+  private async groupResource(
+    mapping: ScimGroupMappingRecord,
+    actor: Actor,
+    tenantId: string | undefined,
+    location: string,
+    accounts?: readonly UserAccount[]
+  ): Promise<ScimGroupResource> {
+    const memberAccounts = accounts ?? await this.accounts(actor, tenantId);
+    const members = memberAccounts
+      .filter((account) => mapping.roles.some((role) => account.roles.includes(role)))
+      .map((account) => this.member(account));
+    return scimGroupResource(mapping, location, members);
+  }
+
+  private async groupMembers(
+    mapping: ScimGroupMappingRecord,
+    accounts: readonly UserAccount[]
+  ): Promise<readonly ScimGroupMember[]> {
+    return accounts
+      .filter((account) => mapping.roles.some((role) => account.roles.includes(role)))
+      .map((account) => this.member(account));
+  }
+
+  private member(account: UserAccount): ScimGroupMember {
+    return {
+      value: account.userId,
+      ...(account.email === undefined ? {} : { display: account.email })
+    };
+  }
+
+  private async accounts(actor: Actor, tenantId?: string): Promise<readonly UserAccount[]> {
+    return (await this.users.list(actor, tenantId)).accounts;
+  }
+
+  private async planMembership(options: {
+    readonly actor: Actor;
+    readonly mapping: ScimGroupMappingRecord;
+    readonly currentMembers: readonly ScimGroupMember[];
+    readonly addMembers: readonly string[];
+    readonly removeMembers: readonly string[];
+    readonly replaceMembers?: readonly string[];
+    readonly tenantId?: string;
+  }): Promise<readonly ScimMembershipChange[]> {
+    const targetMembers = new Set(
+      options.replaceMembers ??
+        [...options.currentMembers.map((member) => member.value), ...options.addMembers]
+    );
+    for (const member of options.removeMembers) {
+      targetMembers.delete(member);
+    }
+    const accounts = await this.accounts(options.actor, options.tenantId);
+    const changes: ScimMembershipChange[] = [];
+    const touchedUsers = new Set([...targetMembers, ...options.removeMembers]);
+    for (const userId of touchedUsers) {
+      const account = accounts.find((candidate) => candidate.userId === userId);
+      if (!account) {
+        throw notFound(`User account '${userId}' was not found`);
+      }
+      const isMember = options.mapping.roles.some((role) => account.roles.includes(role));
+      const shouldBeMember = targetMembers.has(userId);
+      const roles = shouldBeMember
+        ? [...new Set([...account.roles, ...options.mapping.roles])]
+        : account.roles.filter((role) => !options.mapping.roles.includes(role));
+      if (!shouldBeMember && !isMember) {
+        continue;
+      }
+      if (roles.length === 0) {
+        throw badRequest(`User '${userId}' must keep at least one role`);
+      }
+      await this.validateRoles(options.actor, options.tenantId, roles);
+      changes.push({
+        userId: account.userId,
+        expectedVersion: account.version,
+        roles
+      });
+    }
+    return changes;
+  }
+
+  private async applyMembership(
+    actor: Actor,
+    changes: readonly ScimMembershipChange[],
+    metadata: DocumentData | undefined
+  ): Promise<void> {
+    for (const change of changes) {
+      await this.users.changeRoles({
+        actor,
+        userId: change.userId,
+        expectedVersion: change.expectedVersion,
+        roles: change.roles,
+        ...(metadata === undefined ? {} : { metadata: metadata })
+      });
+    }
+  }
+
+  private async optionalGroup(
+    actor: Actor,
+    groupId: string,
+    tenantId?: string
+  ): Promise<ScimGroupMappingRecord | undefined> {
+    try {
+      return await this.mappings.get(actor, groupId, tenantId);
+    } catch (error) {
+      if (isNotFound(error)) {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
+  private async ensureUserAvailable(
     actor: Actor,
     userId: string,
+    externalId: string | undefined,
+    tenantId?: string
+  ): Promise<void> {
+    const accounts = await this.accounts(actor, tenantId);
+    if (accounts.some((account) => account.userId === userId)) {
+      throw conflict(`User account '${userId}' already exists`);
+    }
+    await this.ensureExternalIdAvailable(actor, externalId, userId, tenantId);
+  }
+
+  private async ensureExternalIdAvailable(
+    actor: Actor,
+    externalId: string | undefined,
+    userId: string,
+    tenantId?: string
+  ): Promise<void> {
+    if (externalId === undefined) {
+      return;
+    }
+    const accounts = await this.accounts(actor, tenantId);
+    const existing = accounts
+      .map((account) => ({ account, externalId: scimExternalId(account) }))
+      .find((item) => item.externalId === externalId);
+    if (existing !== undefined && existing.account.userId !== userId) {
+      throw conflict(`SCIM externalId '${externalId}' is already mapped to another user`);
+    }
+  }
+
+  private actorFor(tenantId?: string): Actor {
+    return {
+      id: "scim",
+      roles: ["System Manager"],
+      ...(tenantId === undefined ? {} : { tenantId })
+    };
+  }
+
+  private async ensureUserNameImmutable(
+    write: ScimUserWrite,
+    current: UserAccount
+  ): Promise<void> {
+    if (write.userName !== undefined && write.userName !== current.userId) {
+      throw conflict("SCIM userName cannot change the immutable user id");
+    }
+  }
+
+  private async validateRoles(
+    actor: Actor,
+    tenantId: string | undefined,
+    roles: readonly string[]
+  ): Promise<void> {
+    const resolvedTenantId = await this.resolveTenantId(actor, tenantId);
+    try {
+      await this.roleValidator.validateRoles({ tenantId: resolvedTenantId, roles });
+    } catch (error) {
+      throw validationFailed(validationIssues(error, roles));
+    }
+  }
+
+  private async resolveTenantId(actor: Actor, tenantId?: string): Promise<string> {
+    return tenantId ?? actor.tenantId ?? "default";
+  }
+
+  private async findAccount(
+    actor: Actor,
+    userIdOrExternalId: string,
     tenantId?: string
   ): Promise<UserAccount> {
-    return this.users.get(actor, userId, tenantId);
+    const accounts = await this.accounts(actor, tenantId);
+    const account = accounts.find((candidate) =>
+      candidate.userId === userIdOrExternalId || scimExternalId(candidate) === userIdOrExternalId
+    );
+    if (account === undefined) {
+      throw notFound(`User account '${userIdOrExternalId}' was not found`);
+    }
+    return account;
   }
 
   private async optionalAccount(
@@ -352,24 +579,6 @@ export class ScimService {
         return undefined;
       }
       throw error;
-    }
-  }
-
-  private async ensureExternalIdAvailable(
-    actor: Actor,
-    externalId: string | undefined,
-    userId: string,
-    tenantId?: string
-  ): Promise<void> {
-    if (externalId === undefined) {
-      return;
-    }
-    const list = await this.users.list(actor, tenantId);
-    const existing = list.accounts
-      .map((account) => ({ account, externalId: scimExternalId(account) }))
-      .find((item) => item.externalId === externalId);
-    if (existing !== undefined && existing.account.userId !== userId) {
-      throw conflict(`SCIM externalId '${externalId}' is already mapped to another user`);
     }
   }
 
@@ -418,14 +627,10 @@ export class ScimService {
     };
     return enabled ? this.users.enable(command) : this.users.disable(command);
   }
+}
 
-  private async getRole(
-    role: string,
-    actor: Actor,
-    tenantId?: string
-  ): Promise<RoleRecord> {
-    return this.requiredRoleService().get(actor, role, tenantId);
-  }
+function scimGroupId(displayName: string): string {
+  return `group:${displayName}`;
 }
 
 function externalIdForWrite(
@@ -441,4 +646,11 @@ function externalIdForSync(userId: string, externalId: string | undefined): stri
 
 function isNotFound(error: unknown): boolean {
   return typeof error === "object" && error !== null && "status" in error && (error as { status?: unknown }).status === 404;
+}
+
+function validationIssues(error: unknown, roles: readonly string[]): readonly ValidationIssue[] {
+  if (typeof error === "object" && error !== null && "issues" in error && Array.isArray((error as { issues?: unknown }).issues)) {
+    return (error as { issues: readonly ValidationIssue[] }).issues;
+  }
+  return roles.map((role) => ({ field: "roles", code: "role_not_found", message: `Role '${role}' is not in the role catalog` }));
 }

@@ -110,6 +110,14 @@ export function roleCatalogStream(tenantId: TenantId): StreamName {
   return documentStream(tenantId, "__Roles", "catalog");
 }
 
+export function scimGroupMappingsStream(tenantId: TenantId): StreamName {
+  return documentStream(tenantId, "__ScimGroupMappings", "catalog");
+}
+
+export function scimTokenAuditStream(tenantId: TenantId): StreamName {
+  return documentStream(tenantId, "__ScimTokenAudit", "tokens");
+}
+
 export function jobScheduleOverridesStream(tenantId: TenantId): StreamName {
   return documentStream(tenantId, "__JobSchedules", "overrides");
 }
