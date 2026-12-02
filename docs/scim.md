@@ -16,6 +16,8 @@ SCIM Users map to `UserAccountService.syncProvider`, role changes to `changeRole
 
 SCIM group-to-role mappings are event-sourced in `ScimGroupMappingService`. A group's `displayName` is stable for the `groupId`; the IdP can override the target roles with the `cfFrappeRoles` extension attribute. Every mapped role must already exist and be enabled in the tenant role catalog, so an SCIM group cannot silently invent authorization state.
 
+SCIM external IDs are claimed in a tenant-scoped mapping table with a primary key on `(tenant_id, external_id)`, so concurrent creates for different users cannot both claim the same external ID. The SCIM provider link uses a stable internal subject; the SCIM externalId is an optional, separately persisted attribute.
+
 ## Tokens
 
 Issue and revoke SCIM bearer tokens through the admin API:

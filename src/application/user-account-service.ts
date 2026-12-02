@@ -162,6 +162,7 @@ export interface SyncAuthProviderAccountCommand {
   readonly tenantId?: TenantId;
   readonly expectedVersion?: number;
   readonly metadata?: DocumentData;
+  readonly replaceProviderSubject?: boolean;
 }
 
 export interface AuthenticateUserAccountCommand {
@@ -496,7 +497,11 @@ export class UserAccountService {
     });
     const payload = userAuthProviderChangePayload(providerPayload, link);
     const providerLink = state.providers.find((candidate) => candidate.provider === provider);
-    if (providerLink !== undefined && providerLink.subject !== subject) {
+    if (
+      command.replaceProviderSubject === true &&
+      providerLink !== undefined &&
+      providerLink.subject !== subject
+    ) {
       const saved = await this.appendEvents({
         tenantId,
         stream: userAccountsStream(tenantId, userId),

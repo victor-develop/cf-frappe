@@ -1,5 +1,6 @@
 import {
   InMemoryScimTokenStore,
+  InMemoryScimExternalIdStore,
   RoleCatalogUserRoleValidator,
   RoleService,
   ScimGroupMappingService,
@@ -161,6 +162,27 @@ describe("scim api", () => {
     });
     expect(patched.status).toBe(200);
     await expect(patched.json()).resolves.toMatchObject({ roles: ["User"], active: true });
+
+    const removedExternalId = await app.request("/scim/v2/Users/ada@example.com", {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        schemas: ["urn:ietf:params:scim:schemas:core:2.0:PatchOp"],
+        Operations: [{ op: "remove", path: "externalId" }]
+      })
+    });
+    expect(removedExternalId.status).toBe(200);
+    await expect(removedExternalId.json()).resolves.not.toHaveProperty("externalId");
+
+    const removeAllRoles = await app.request("/scim/v2/Users/ada@example.com", {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        schemas: ["urn:ietf:params:scim:schemas:core:2.0:PatchOp"],
+        Operations: [{ op: "remove", path: "roles" }]
+      })
+    });
+    expect(removeAllRoles.status).toBe(400);
 
     const group = await app.request("/scim/v2/Groups", {
       method: "POST",
@@ -438,7 +460,8 @@ async function makeScimApp() {
       ids: deterministicIds(["scim-group-event-1", "scim-group-event-2", "scim-group-event-3", "scim-group-event-4"]),
       clock: fixedClock(now)
     }),
-    roleValidator: new RoleCatalogUserRoleValidator({ events: services.events })
+    roleValidator: new RoleCatalogUserRoleValidator({ events: services.events }),
+    externalIds: new InMemoryScimExternalIdStore(),
   });
   const tokens = new ScimTokenService({
     tokens: new InMemoryScimTokenStore(),

@@ -27,6 +27,7 @@ export interface CreateScimGroupMappingCommand {
   readonly displayName: string;
   readonly description?: string;
   readonly roles: readonly string[];
+  readonly enabled?: boolean;
   readonly tenantId?: TenantId;
   readonly metadata?: DocumentData;
 }
@@ -76,13 +77,46 @@ export class ScimGroupMappingService {
         groupId: normalizeRequiredScimGroupText(command.groupId, "SCIM group id"),
         displayName: normalizeRequiredScimGroupText(command.displayName, "SCIM group displayName"),
         ...(command.description === undefined ? {} : { description: command.description }),
-        roles
+        roles,
+        ...(command.enabled === undefined ? {} : { enabled: command.enabled })
       }
     });
     const group = foldScimGroupMappingsFrom(state, tenantId, saved).groups
       .find((record) => record.groupId === command.groupId);
     if (!group) {
       throw notFound(`SCIM group '${command.groupId}' was not found`);
+    }
+    return group;
+  }
+
+  async disable(command: {
+    readonly actor: Actor;
+    readonly groupId: string;
+    readonly tenantId?: TenantId;
+    readonly metadata?: DocumentData;
+  }): Promise<ScimGroupMappingRecord> {
+    const tenantId = resolveScimGroupTenant(command.actor, this.adminRoles, command.tenantId);
+    const state = await this.stateFor(tenantId);
+    const current = existingScimGroupMapping(state, command.groupId);
+    if (!current.enabled) {
+      return current;
+    }
+    const saved = await appendScimGroupMappingEvent(this.events, {
+      tenantId,
+      actor: command.actor,
+      metadata: command.metadata,
+      ids: this.ids,
+      clock: this.clock,
+      expectedVersion: state.version,
+      payload: {
+        kind: "ScimGroupMappingDisabled",
+        groupId: current.groupId
+      }
+    });
+    const group = foldScimGroupMappingsFrom(state, tenantId, saved).groups
+      .find((record) => record.groupId === current.groupId);
+    if (!group) {
+      throw notFound(`SCIM group '${current.groupId}' was not found`);
     }
     return group;
   }

@@ -13,6 +13,7 @@ export type ScimGroupMappingEventPayload =
       readonly displayName: string;
       readonly description?: string;
       readonly roles: readonly string[];
+      readonly enabled?: boolean;
     }
   | {
       readonly kind: "ScimGroupMappingUpdated";
@@ -82,7 +83,7 @@ export function foldScimGroupMappingsFrom(
           displayName: event.payload.displayName,
           ...(event.payload.description === undefined ? {} : { description: event.payload.description }),
           roles: [...event.payload.roles],
-          enabled: true,
+          enabled: event.payload.enabled ?? true,
           createdAt: event.occurredAt,
           updatedAt: event.occurredAt
         });
@@ -95,7 +96,6 @@ export function foldScimGroupMappingsFrom(
         groups.set(event.payload.groupId, {
           ...current,
           ...(event.payload.displayName === undefined ? {} : { displayName: event.payload.displayName }),
-          ...(event.payload.description === undefined ? {} : { description: event.payload.description }),
           ...(event.payload.description === undefined ? {} : { description: event.payload.description }),
           ...(event.payload.roles === undefined ? {} : { roles: [...event.payload.roles] }),
           ...(event.payload.enabled === undefined ? {} : { enabled: event.payload.enabled }),

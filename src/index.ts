@@ -206,5 +206,6 @@ export * from "./ports/job-queue.js";
 export * from "./ports/password-hasher.js";
 export * from "./ports/projection-store.js";
 export * from "./ports/scim-token-store.js";
+export * from "./ports/scim-external-id-store.js";
 export * from "./ports/print-pdf-renderer.js";
 export * from "./ports/realtime.js";

@@ -27,7 +27,7 @@ export interface ScimUserResource {
   readonly schemas: readonly string[];
   readonly id: string;
   readonly userName: string;
-  readonly externalId: string;
+  readonly externalId?: string | undefined;
   readonly emails?: readonly ScimEmail[];
   readonly roles?: readonly string[];
   readonly active: boolean;
@@ -285,14 +285,14 @@ export function scimListResponse<TResource>(
 
 export function scimUserResource(
   account: UserAccount,
-  externalId: string,
+  externalId: string | undefined,
   location: string
 ): ScimUserResource {
   return {
     schemas: [SCIM_USER_SCHEMA],
     id: account.userId,
     userName: account.userId,
-    externalId,
+    ...(externalId === undefined ? {} : { externalId }),
     ...(account.email === undefined ? {} : { emails: [{ value: account.email, primary: true }] }),
     roles: [...account.roles],
     active: account.enabled,
@@ -358,12 +358,15 @@ export function scimGroupFilterMatches(resource: ScimGroupResource, filter: stri
   return actual.localeCompare(parsed.value, undefined, { sensitivity: "accent" }) === 0;
 }
 
-export function scimExternalId(account: UserAccount, requested?: string | undefined): string {
+export function scimExternalId(account: UserAccount, requested?: string | undefined): string | undefined {
   if (requested !== undefined) {
     return requested;
   }
   const provider = account.providers?.find((link) => link.provider === "scim");
-  return provider?.subject ?? account.userId;
+  if (provider === undefined || provider.subject === `scim:${account.userId}`) {
+    return undefined;
+  }
+  return provider.subject;
 }
 
 interface MutableScimUserWrite {
@@ -516,6 +519,9 @@ function scimPatchCollection(
   const currentSet = new Set(current.map((item) => item.toLowerCase()));
   if (op === "add") {
     return [...current, ...values.filter((value) => !currentSet.has(value.toLowerCase()))];
+  }
+  if (values.length === 0) {
+    return [];
   }
   const removing = new Set(values.map((item) => item.toLowerCase()));
   return current.filter((item) => !removing.has(item.toLowerCase()));
