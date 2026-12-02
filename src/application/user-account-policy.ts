@@ -54,8 +54,8 @@ export function normalizeRequiredUserAccountText(value: string, label: string): 
   return normalized;
 }
 
-export function normalizeOptionalUserEmail(value: string | undefined): string | undefined {
-  if (value === undefined) {
+export function normalizeOptionalUserEmail(value: string | null | undefined): string | undefined {
+  if (value === undefined || value === null) {
     return undefined;
   }
   const normalized = value.trim().toLowerCase();

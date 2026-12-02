@@ -47,6 +47,10 @@ export interface UserAuthProviderPayloadInput {
   readonly emailVerifiedAt?: string | null;
 }
 
+export interface UserAuthProviderSubjectReplacedPayloadInput extends UserAuthProviderPayloadInput {
+  readonly previousSubject: string;
+}
+
 export interface UserAuthProviderCreatedPayloadsInput extends UserAuthProviderPayloadInput {
   readonly roles: readonly string[];
   readonly enabled: boolean;
@@ -73,6 +77,10 @@ export interface UserEmailVerificationRequestedPayloadInput {
 export interface UserEmailPayloadInput {
   readonly userId: string;
   readonly email: string;
+}
+
+export interface UserEmailClearPayloadInput {
+  readonly userId: string;
 }
 
 export interface UserAccountStatusPayloadInput {
@@ -139,6 +147,22 @@ export function userAuthProviderSyncedPayload(
     kind: "UserAuthProviderSynced",
     userId: input.userId,
     provider: input.provider,
+    subject: input.subject,
+    ...(input.email === undefined ? {} : { email: input.email }),
+    ...(input.roles === undefined ? {} : { roles: input.roles }),
+    ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
+    ...(input.emailVerifiedAt === undefined ? {} : { emailVerifiedAt: input.emailVerifiedAt })
+  };
+}
+
+export function userAuthProviderSubjectReplacedPayload(
+  input: UserAuthProviderSubjectReplacedPayloadInput
+): Extract<UserAccountEventPayload, { readonly kind: "UserAuthProviderSubjectReplaced" }> {
+  return {
+    kind: "UserAuthProviderSubjectReplaced",
+    userId: input.userId,
+    provider: input.provider,
+    previousSubject: input.previousSubject,
     subject: input.subject,
     ...(input.email === undefined ? {} : { email: input.email }),
     ...(input.roles === undefined ? {} : { roles: input.roles }),
@@ -233,6 +257,15 @@ export function userEmailVerifiedPayload(
     kind: "UserEmailVerified",
     userId: input.userId,
     email: input.email
+  };
+}
+
+export function userEmailClearedPayload(
+  input: UserEmailClearPayloadInput
+): Extract<UserAccountEventPayload, { readonly kind: "UserEmailCleared" }> {
+  return {
+    kind: "UserEmailCleared",
+    userId: input.userId
   };
 }
 
@@ -337,6 +370,13 @@ export type UserAuthProviderChangePayload = Extract<
   { readonly kind: "UserAuthProviderSynced" | "UserAuthProviderLinked" }
 >;
 
+export function userAuthProviderSubjectReplacedPayloadFrom(
+  input: UserAuthProviderPayloadInput,
+  previousSubject: string
+): Extract<UserAccountEventPayload, { readonly kind: "UserAuthProviderSubjectReplaced" }> {
+  return userAuthProviderSubjectReplacedPayload({ ...input, previousSubject });
+}
+
 export function findUserAuthProviderLink(
   providers: readonly UserAuthProviderLink[],
   provider: string,
@@ -384,6 +424,10 @@ declare module "../core/types.js" {
       UserAccountEventPayload,
       { readonly kind: "UserAuthProviderSynced" }
     >;
+    readonly UserAuthProviderSubjectReplaced: Extract<
+      UserAccountEventPayload,
+      { readonly kind: "UserAuthProviderSubjectReplaced" }
+    >;
     readonly UserPasswordChanged: Extract<
       UserAccountEventPayload,
       { readonly kind: "UserPasswordChanged" }
@@ -411,6 +455,10 @@ declare module "../core/types.js" {
     readonly UserEmailVerified: Extract<
       UserAccountEventPayload,
       { readonly kind: "UserEmailVerified" }
+    >;
+    readonly UserEmailCleared: Extract<
+      UserAccountEventPayload,
+      { readonly kind: "UserEmailCleared" }
     >;
     readonly UserEmailVerificationDeliveryFailed: Extract<
       UserAccountEventPayload,

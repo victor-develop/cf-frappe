@@ -362,6 +362,91 @@ describe("UserAccountService", () => {
     ]);
   });
 
+  it("keeps generic provider subject links distinct unless replacement is explicitly requested", async () => {
+    const events = new InMemoryEventStore();
+    const userAccounts = new UserAccountService({
+      events,
+      passwords: deterministicPasswords(),
+      ids: deterministicIds(["generic-create-1", "generic-link-1", "generic-link-2"]),
+      clock: fixedClock("2026-01-02T00:00:00.000Z")
+    });
+    await userAccounts.create({
+      actor: admin,
+      userId: "owner@example.com",
+      password: "secret-123",
+      roles: ["User"]
+    });
+    await userAccounts.syncProvider({
+      actor: admin,
+      userId: "owner@example.com",
+      provider: "oidc",
+      subject: "subject-1",
+      roles: ["User"]
+    });
+    const second = await userAccounts.syncProvider({
+      actor: admin,
+      userId: "owner@example.com",
+      provider: "oidc",
+      subject: "subject-2",
+      roles: ["User"]
+    });
+
+    expect(second.providers).toHaveLength(2);
+    expect(second.providers?.map((link) => link.subject)).toEqual(["subject-1", "subject-2"]);
+  });
+
+  it("clears email and pending verification state through an explicit email-clear command", async () => {
+    const events = new InMemoryEventStore();
+    const notifier = createInMemoryAccountRecoveryNotifier();
+    const userAccounts = new UserAccountService({
+      events,
+      passwords: deterministicPasswords(),
+      ids: deterministicIds(["clear-create-1", "clear-link-1", "clear-verification-1", "clear-email-1"]),
+      recovery: notifier,
+      recoveryTokens: deterministicIds(["verification-token-1"]),
+      clock: fixedClock("2026-01-02T00:00:00.000Z")
+    });
+    await userAccounts.create({
+      actor: admin,
+      userId: "owner@example.com",
+      email: "owner@example.com",
+      password: "secret-123",
+      roles: ["User"]
+    });
+    await userAccounts.syncProvider({
+      actor: admin,
+      userId: "owner@example.com",
+      provider: "oidc",
+      subject: "subject-1",
+      email: "owner@example.com",
+      emailVerified: false
+    });
+    const verification = await userAccounts.requestEmailVerification({
+      userId: "owner@example.com",
+      tenantId: "acme"
+    });
+    expect(verification.delivered).toBe(true);
+    const cleared = await userAccounts.clearEmail({
+      actor: admin,
+      userId: "owner@example.com",
+      tenantId: "acme"
+    });
+
+    expect(cleared.enabled).toBe(true);
+    expect(cleared).not.toHaveProperty("email");
+    expect(cleared).not.toHaveProperty("emailVerifiedAt");
+    expect(cleared).not.toHaveProperty("emailVerification");
+    const kinds = (await events.readStream(userAccountsStream("acme", "owner@example.com"))).map(
+      (event) => event.payload.kind
+    );
+    expect(kinds).toEqual([
+      "UserAccountCreated",
+      "UserAuthProviderLinked",
+      "UserEmailVerificationRequested",
+      "UserEmailCleared"
+    ]);
+  });
+
   it("clears pending recovery challenges when provider sync disables an account", async () => {
     const events = new InMemoryEventStore();
     const notifier = createInMemoryAccountRecoveryNotifier();

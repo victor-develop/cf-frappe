@@ -42,6 +42,8 @@ import {
   foldPrintSettingsFrom,
   foldRoleCatalog,
   foldRoleCatalogFrom,
+  foldScimGroupMappings,
+  foldScimGroupMappingsFrom,
   foldSavedListFilters,
   foldSavedListFiltersFrom,
   foldSavedReports,
@@ -622,6 +624,28 @@ const cases: readonly FoldCase<unknown>[] = [
     ),
     foldAll: (stream) => foldRoleCatalog(TENANT, stream),
     foldFrom: (initial, stream) => foldRoleCatalogFrom(initial, TENANT, stream)
+  }),
+  foldCase({
+    name: "foldScimGroupMappings",
+    events: events(
+      {
+        kind: "ScimGroupMappingCreated",
+        groupId: "group:Engineering",
+        displayName: "Engineering",
+        description: "IdP group",
+        roles: ["Engineering"]
+      },
+      {
+        kind: "ScimGroupMappingUpdated",
+        groupId: "group:Engineering",
+        displayName: "Engineering",
+        roles: ["User", "Engineering"],
+        enabled: true
+      },
+      { kind: "ScimGroupMappingDisabled", groupId: "group:Engineering" }
+    ),
+    foldAll: (stream) => foldScimGroupMappings(TENANT, stream),
+    foldFrom: (initial, stream) => foldScimGroupMappingsFrom(initial, TENANT, stream)
   }),
   foldCase({
     name: "foldJobScheduleOverrides",

@@ -15,11 +15,13 @@ import {
   findUserAuthProviderLink,
   userAccountEvent,
   userAuthProviderChangePayload,
+  userAuthProviderSubjectReplacedPayload,
   userAuthProviderCreatedPayloads,
   userAuthProviderPayloadInput,
   userEmailVerificationDeliveryFailedPayload,
   userEmailVerificationRequestedPayload,
   userEmailVerifiedPayload,
+  userEmailClearedPayload,
   userPasswordChangedPayload,
   userPasswordRehashedPayload,
   userPasswordResetDeliveryFailedPayload,
@@ -46,6 +48,7 @@ import type { AccountRecoveryNotifier } from "../ports/account-recovery.js";
 import type { AuditEventStore } from "../ports/audit-event-store.js";
 import { systemClock, type Clock } from "../ports/clock.js";
 import type { EventStore } from "../ports/event-store.js";
+import type { EventAppendBatchEntry, EventBatchStore } from "../ports/event-store.js";
 import { cryptoIdGenerator, type IdGenerator } from "../ports/id-generator.js";
 import type { PasswordHasher } from "../ports/password-hasher.js";
 import {
@@ -133,6 +136,12 @@ export interface ChangeUserRolesCommand {
   readonly metadata?: DocumentData;
 }
 
+export interface ApplyUserAccountRoleChange {
+  readonly userId: string;
+  readonly roles: readonly string[];
+  readonly expectedVersion?: number;
+}
+
 export interface SetUserAccountEnabledCommand {
   readonly actor: Actor;
   readonly userId: string;
@@ -146,13 +155,14 @@ export interface SyncAuthProviderAccountCommand {
   readonly provider: string;
   readonly subject: string;
   readonly userId?: string;
-  readonly email?: string;
+  readonly email?: string | null;
   readonly roles?: readonly string[];
   readonly enabled?: boolean;
   readonly emailVerified?: boolean;
   readonly tenantId?: TenantId;
   readonly expectedVersion?: number;
   readonly metadata?: DocumentData;
+  readonly replaceProviderSubject?: boolean;
 }
 
 export interface AuthenticateUserAccountCommand {
@@ -358,6 +368,67 @@ export class UserAccountService {
     return this.refold(tenantId, userId, state.version, saved);
   }
 
+  async applyRoleChanges(command: {
+    readonly actor: Actor;
+    readonly changes: readonly ApplyUserAccountRoleChange[];
+    readonly tenantId?: TenantId;
+    readonly metadata?: DocumentData;
+  }): Promise<readonly UserAccount[]> {
+    ensureUserAccountAdmin(command.actor, this.adminRoles);
+    const tenantId = resolveUserAccountActorTenant(command.actor, command.tenantId);
+    const batchEvents = this.events as EventStore & Partial<EventBatchStore>;
+    if (typeof batchEvents.appendBatch !== "function") {
+      throw notFound("Atomic user role changes are unavailable");
+    }
+    const entries: EventAppendBatchEntry[] = [];
+    for (const change of command.changes) {
+      const userId = normalizeRequiredUserAccountText(change.userId, "User id");
+      const roles = normalizeRequiredUserRoles(change.roles);
+      const state = await this.stateFor(tenantId, userId);
+      ensureUserAccountExpectedVersion(state, change.expectedVersion);
+      await this.validateRoles(tenantId, roles);
+      if (planUserAccountRoleChange(state, roles).status === "noop") {
+        continue;
+      }
+      const stream = userAccountsStream(tenantId, userId);
+      entries.push({
+        stream,
+        expectedVersion: state.version,
+        events: [
+          userAccountEvent({
+            id: this.ids.next("evt_"),
+            tenantId,
+            stream,
+            actorId: command.actor.id,
+            occurredAt: this.clock.now(),
+            payload: userRolesChangedPayload({ userId, roles }),
+            ...(command.metadata === undefined ? {} : { metadata: command.metadata })
+          })
+        ]
+      });
+    }
+    if (entries.length === 0) {
+      return [];
+    }
+    const saved = await batchEvents.appendBatch(entries);
+    return await Promise.all(
+      entries.map(async (entry) => {
+        const userId = (entry.events[0]?.payload as { readonly userId?: string }).userId;
+        if (userId === undefined) {
+          throw notFound("Batched role change is missing a user id");
+        }
+        return publicUserAccount(
+          replayUserAccountAppend(
+            tenantId,
+            userId,
+            await this.events.readStream(userAccountsStream(tenantId, userId), { maxSequence: entry.expectedVersion }),
+            saved.filter((event) => event.stream === entry.stream)
+          )
+        );
+      })
+    );
+  }
+
   async enable(command: SetUserAccountEnabledCommand): Promise<UserAccount> {
     return this.changeEnabled(command, true);
   }
@@ -425,6 +496,29 @@ export class UserAccountService {
       ...(verifiedPatch === undefined ? {} : { emailVerifiedAt: verifiedPatch })
     });
     const payload = userAuthProviderChangePayload(providerPayload, link);
+    const providerLink = state.providers.find((candidate) => candidate.provider === provider);
+    if (
+      command.replaceProviderSubject === true &&
+      providerLink !== undefined &&
+      providerLink.subject !== subject
+    ) {
+      const saved = await this.appendEvents({
+        tenantId,
+        stream: userAccountsStream(tenantId, userId),
+        expectedVersion: state.version,
+        actorId: command.actor.id,
+        metadata: command.metadata,
+        events: [
+          {
+            payload: userAuthProviderSubjectReplacedPayload({
+              ...providerPayload,
+              previousSubject: providerLink.subject
+            })
+          }
+        ]
+      });
+      return this.refold(tenantId, userId, state.version, saved);
+    }
     if (link !== undefined && !providerSyncChangesState(state, link, payload)) {
       return publicUserAccount(state);
     }
@@ -644,6 +738,32 @@ export class UserAccountService {
         userId,
         email: challenge.email
       })
+    });
+    return this.refold(tenantId, userId, state.version, saved);
+  }
+
+  async clearEmail(command: {
+    readonly actor: Actor;
+    readonly userId: string;
+    readonly tenantId?: TenantId;
+    readonly expectedVersion?: number;
+    readonly metadata?: DocumentData;
+  }): Promise<UserAccount> {
+    ensureUserAccountAdmin(command.actor, this.adminRoles);
+    const tenantId = resolveUserAccountActorTenant(command.actor, command.tenantId);
+    const userId = normalizeRequiredUserAccountText(command.userId, "User id");
+    const state = await this.existingStateFor(tenantId, userId);
+    ensureUserAccountExpectedVersion(state, command.expectedVersion);
+    if (state.email === undefined) {
+      return publicUserAccount(state);
+    }
+    const saved = await this.appendEvent({
+      tenantId,
+      stream: userAccountsStream(tenantId, userId),
+      expectedVersion: state.version,
+      actorId: command.actor.id,
+      metadata: command.metadata,
+      payload: userEmailClearedPayload({ userId })
     });
     return this.refold(tenantId, userId, state.version, saved);
   }
