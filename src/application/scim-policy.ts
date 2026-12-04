@@ -11,6 +11,8 @@ export const SCIM_LIST_RESPONSE_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:
 export const SCIM_SCHEMA_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Schema";
 export const SCIM_EXTENSION_PREFIX = "cfFrappe";
 export const SCIM_PROVIDER_SUBJECT_PREFIX = "scim:";
+export const SCIM_GROUP_ROLES_EXTENSION_SCHEMA =
+  "urn:cf-frappe:params:scim:schemas:extension:2.0:GroupRoles";
 
 export interface ScimUserWrite {
   readonly userName?: string | undefined;
@@ -312,7 +314,7 @@ export function scimGroupResource(
   members: readonly ScimGroupMember[] = []
 ): ScimGroupResource {
   return {
-    schemas: [SCIM_GROUP_SCHEMA],
+    schemas: [SCIM_GROUP_SCHEMA, SCIM_GROUP_ROLES_EXTENSION_SCHEMA],
     id: group.groupId,
     displayName: group.displayName,
     ...(group.description === undefined ? {} : { description: group.description }),

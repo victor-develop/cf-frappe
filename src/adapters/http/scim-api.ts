@@ -13,6 +13,7 @@ import {
   SCIM_PATCH_SCHEMA,
   SCIM_SCHEMA_SCHEMA,
   SCIM_USER_SCHEMA,
+  SCIM_GROUP_ROLES_EXTENSION_SCHEMA,
   parseScimListOptions,
   scimListResponse
 } from "../../application/scim-policy.js";
@@ -327,6 +328,12 @@ function resourceTypes() {
       id: "Group",
       endpoint: "/Groups",
       schema: SCIM_GROUP_SCHEMA,
+      schemaExtensions: [
+        {
+          schema: SCIM_GROUP_ROLES_EXTENSION_SCHEMA,
+          required: false
+        }
+      ],
       meta: { resourceType: "ResourceType" }
     }
   ];
@@ -369,6 +376,23 @@ function schemas() {
         scimAttribute("description", "string", false, "none"),
         scimAttribute("active", "boolean", false, "none"),
         { name: "members", type: "complex", multiValued: true, required: false, mutability: "readWrite", returned: "default", subAttributes: [scimSubAttribute("value", "string"), scimSubAttribute("display", "string")] }
+      ],
+      meta: { resourceType: "Schema" }
+    },
+    {
+      schemas: [SCIM_SCHEMA_SCHEMA],
+      id: SCIM_GROUP_ROLES_EXTENSION_SCHEMA,
+      name: "GroupRoles",
+      description: "cf-frappe roles mapped from a SCIM group",
+      attributes: [
+        {
+          name: "cfFrappeRoles",
+          type: "string",
+          multiValued: true,
+          required: false,
+          mutability: "readWrite",
+          returned: "default"
+        }
       ],
       meta: { resourceType: "Schema" }
     },
