@@ -14,7 +14,7 @@ Mount `createScimApi` at the root of a Worker route. The resource base is `/scim
 
 SCIM Users map to `UserAccountService.syncProvider`, role changes to `changeRoles`, enablement to `enable` / `disable`, and SCIM Groups map to the event-sourced role catalog. Writes do not update user state directly.
 
-SCIM group-to-role mappings are event-sourced in `ScimGroupMappingService`. A group's `displayName` is stable for the `groupId`; the IdP can override the target roles with the `cfFrappeRoles` extension attribute. Every mapped role must already exist and be enabled in the tenant role catalog, so an SCIM group cannot silently invent authorization state.
+SCIM group-to-role mappings are event-sourced in `ScimGroupMappingService`. A group's `displayName` is stable for the `groupId`; the IdP can override the target roles with the standards-conformant extension schema `urn:cf-frappe:params:scim:schemas:extension:2.0:GroupRoles` and its `cfFrappeRoles` attribute. Group resources list both the core Group schema and this extension in `schemas`, and `ResourceTypes/Group` declares the extension with `schemaExtensions`. Every mapped role must already exist and be enabled in the tenant role catalog, so an SCIM group cannot silently invent authorization state.
 
 SCIM external IDs are claimed in a tenant-scoped mapping table with a primary key on `(tenant_id, external_id)`, so concurrent creates for different users cannot both claim the same external ID. The SCIM provider link uses a stable internal subject; the SCIM externalId is an optional, separately persisted attribute.
 

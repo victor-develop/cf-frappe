@@ -16,6 +16,7 @@ import {
   scimGroupMappingsStream,
   roleCatalogStream,
   scimTokenAuditStream,
+  SCIM_GROUP_ROLES_EXTENSION_SCHEMA,
   type ActorResolver,
   type PasswordHasher
 } from "../../src";
@@ -191,7 +192,10 @@ describe("scim api", () => {
     });
     expect(group.status).toBe(201);
     await expect(group.json()).resolves.toMatchObject({
-      schemas: ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+      schemas: [
+        "urn:ietf:params:scim:schemas:core:2.0:Group",
+        SCIM_GROUP_ROLES_EXTENSION_SCHEMA
+      ],
       id: "group:Engineering",
       displayName: "Engineering",
       roles: ["Engineering"],
@@ -343,6 +347,54 @@ describe("scim api", () => {
     const groupUser = await app.request("/scim/v2/Users/replace@example.com", { headers });
     await expect(groupUser.json()).resolves.toMatchObject({ roles: ["Task Manager", "User"] });
     expect(services.events.readStream(scimGroupMappingsStream("acme"))).resolves.toHaveLength(1);
+  });
+
+  it("declares group role mappings as a standards-conformant SCIM extension", async () => {
+    const { app } = await makeScimApp();
+    const token = await issueToken(app);
+    const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+    const resourceType = await app.request("/scim/v2/ResourceTypes/Group", { headers });
+    expect(resourceType.status).toBe(200);
+    await expect(resourceType.json()).resolves.toMatchObject({
+      schemaExtensions: [
+        {
+          schema: SCIM_GROUP_ROLES_EXTENSION_SCHEMA,
+          required: false
+        }
+      ]
+    });
+
+    const schema = await app.request(`/scim/v2/Schemas/${encodeURIComponent(SCIM_GROUP_ROLES_EXTENSION_SCHEMA)}`, { headers });
+    expect(schema.status).toBe(200);
+    await expect(schema.json()).resolves.toMatchObject({
+      schemas: ["urn:ietf:params:scim:schemas:core:2.0:Schema"],
+      id: SCIM_GROUP_ROLES_EXTENSION_SCHEMA,
+      attributes: [
+        {
+          name: "cfFrappeRoles",
+          type: "string",
+          multiValued: true
+        }
+      ]
+    });
+
+    const group = await app.request("/scim/v2/Groups", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        displayName: "Extension Group",
+        cfFrappeRoles: ["Task Manager"]
+      })
+    });
+    expect(group.status).toBe(201);
+    await expect(group.json()).resolves.toMatchObject({
+      schemas: [
+        "urn:ietf:params:scim:schemas:core:2.0:Group",
+        SCIM_GROUP_ROLES_EXTENSION_SCHEMA
+      ],
+      roles: ["Task Manager"]
+    });
   });
 
   it("validates roles, resolves external ids, rejects conflicts, filters, and paginates users", async () => {
