@@ -4,8 +4,10 @@ import { systemClock, type Clock } from "../ports/clock.js";
 import { cryptoIdGenerator, type IdGenerator } from "../ports/id-generator.js";
 import type { PasswordHasher } from "../ports/password-hasher.js";
 import type { EventStore } from "../ports/event-store.js";
-import { appendScimTokenAuditEvent } from "./scim-token-events.js";
+import { appendScimTokenAuditEvent, scimTokenAuditEvent, type ScimTokenAuditEventPayload } from "./scim-token-events.js";
+import { scimTokenAuditStream } from "../core/streams.js";
 import type { ScimTokenRecord, ScimTokenStore } from "../ports/scim-token-store.js";
+import type { ScimAtomicOperation, ScimAtomicStore } from "../ports/scim-atomic-store.js";
 
 export const MAX_SCIM_TOKEN_EXPIRY_SECONDS = 31_536_000;
 
@@ -13,6 +15,7 @@ export interface ScimTokenServiceOptions {
   readonly tokens: ScimTokenStore;
   readonly tokenSecrets: PasswordHasher;
   readonly events: EventStore;
+  readonly atomicStore?: ScimAtomicStore;
   readonly ids?: IdGenerator;
   readonly clock?: Clock;
   readonly adminRoles?: readonly string[];
@@ -47,6 +50,7 @@ export class ScimTokenService {
   private readonly ids: IdGenerator;
   private readonly clock: Clock;
   private readonly adminRoles: readonly string[];
+  private readonly atomicStore: ScimAtomicStore | undefined;
 
   constructor(options: ScimTokenServiceOptions) {
     this.tokens = options.tokens;
@@ -55,6 +59,7 @@ export class ScimTokenService {
     this.ids = options.ids ?? cryptoIdGenerator;
     this.clock = options.clock ?? systemClock;
     this.adminRoles = options.adminRoles ?? [SYSTEM_MANAGER_ROLE];
+    this.atomicStore = options.atomicStore;
   }
 
   async issue(command: IssueScimTokenCommand): Promise<ScimTokenIssueResult> {
@@ -76,18 +81,23 @@ export class ScimTokenService {
         ? {}
         : { expiresAt: scimTokenExpiresAt(createdAt, command.expiresInSeconds) })
     };
-    await this.tokens.put(record);
-    await appendScimTokenAuditEvent(this.events, {
+    await this.commitTokenLifecycle({
       tenantId,
       actor: command.actor,
-      ids: this.ids,
-      clock: this.clock,
-      payload: {
-        kind: "ScimTokenIssued",
-        tokenId,
-        name,
-        ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt })
-      }
+      events: [
+        {
+          kind: "ScimTokenIssued",
+          tokenId,
+          name,
+          ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt })
+        }
+      ],
+      operations: [
+        {
+          kind: "ScimTokenPut",
+          record
+        }
+      ]
     });
     return { token, record: publicScimToken(record) };
   }
@@ -107,16 +117,23 @@ export class ScimTokenService {
       throw notFound(`SCIM token '${id}' was not found`);
     }
     const revokedAt = this.clock.now();
-    await this.tokens.revoke({ tenantId: resolvedTenantId, tokenId: id, revokedAt });
-    await appendScimTokenAuditEvent(this.events, {
+    await this.commitTokenLifecycle({
       tenantId: resolvedTenantId,
       actor,
-      ids: this.ids,
-      clock: this.clock,
-      payload: {
-        kind: "ScimTokenRevoked",
-        tokenId: id
-      }
+      events: [
+        {
+          kind: "ScimTokenRevoked",
+          tokenId: id
+        }
+      ],
+      operations: [
+        {
+          kind: "ScimTokenRevoke",
+          tenantId: resolvedTenantId,
+          tokenId: id,
+          revokedAt
+        }
+      ]
     });
     return publicScimToken({ ...record, revokedAt: record.revokedAt ?? revokedAt });
   }
@@ -151,6 +168,56 @@ export class ScimTokenService {
       roles: [SYSTEM_MANAGER_ROLE],
       tenantId: record.tenantId
     };
+  }
+
+  private async commitTokenLifecycle(options: {
+    readonly tenantId: TenantId;
+    readonly actor: Actor;
+    readonly events: readonly ScimTokenAuditEventPayload[];
+    readonly operations: readonly ScimAtomicOperation[];
+  }): Promise<void> {
+    if (this.atomicStore !== undefined) {
+      const stream = scimTokenAuditStream(options.tenantId);
+      const currentVersion = await this.events.currentVersion(stream);
+      await this.atomicStore.commit({
+        events: [
+          {
+            stream,
+            expectedVersion: currentVersion,
+            events: options.events.map((payload) => scimTokenAuditEvent({
+              tenantId: options.tenantId,
+              actor: options.actor,
+              ids: this.ids,
+              clock: this.clock,
+              payload
+            }))
+          }
+        ],
+        operations: options.operations
+      });
+      return;
+    }
+    await appendScimTokenAuditEvent(this.events, {
+      tenantId: options.tenantId,
+      actor: options.actor,
+      ids: this.ids,
+      clock: this.clock,
+      payload: options.events[0]!
+    });
+    for (const operation of options.operations) {
+      switch (operation.kind) {
+        case "ScimTokenPut":
+          await this.tokens.put(operation.record);
+          break;
+        case "ScimTokenRevoke":
+          await this.tokens.revoke({
+            tenantId: operation.tenantId,
+            tokenId: operation.tokenId,
+            revokedAt: operation.revokedAt
+          });
+          break;
+      }
+    }
   }
 }
 

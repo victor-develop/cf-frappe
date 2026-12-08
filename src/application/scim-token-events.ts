@@ -75,6 +75,31 @@ export async function appendScimTokenAuditEvent(
   }
 }
 
+export function scimTokenAuditEvent(
+  input: {
+    readonly tenantId: TenantId;
+    readonly actor: Actor;
+    readonly metadata?: DocumentData | undefined;
+    readonly ids: IdGenerator;
+    readonly clock: Clock;
+    readonly payload: ScimTokenAuditEventPayload;
+  }
+): NewDomainEvent<ScimTokenAuditEventPayload> {
+  const stream = scimTokenAuditStream(input.tenantId);
+  return {
+    id: input.ids.next("evt_"),
+    tenantId: input.tenantId,
+    stream,
+    type: scimTokenAuditEventType(input.payload),
+    doctype: "__ScimTokenAudit",
+    documentName: "tokens",
+    actorId: input.actor.id,
+    occurredAt: input.clock.now(),
+    payload: input.payload,
+    metadata: input.metadata ?? {}
+  };
+}
+
 export function isScimTokenAuditEvent(
   event: DomainEvent
 ): event is DomainEvent<ScimTokenAuditEventPayload> {

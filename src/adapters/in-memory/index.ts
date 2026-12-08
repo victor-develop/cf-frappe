@@ -11,4 +11,5 @@ export * from "./projection-store.js";
 export * from "./realtime.js";
 export * from "./scim-token-store.js";
 export * from "./scim-external-id-store.js";
+export * from "./scim-atomic-store.js";
 export * from "./snapshot-store.js";
