@@ -28,7 +28,7 @@ POST /api/scim/tokens/:tokenId/revoke
 GET  /api/scim/tokens?tenant=acme
 ```
 
-An issued token is returned once. D1 stores only its hash; token IDs and secrets are random and the token verifier looks up a token by ID before checking its hash. The active-token touch is conditional on `revoked_at IS NULL` and an unexpired `expires_at`. Token issue and revoke lifecycle events are appended to an event stream; concurrent audit appends retry on version conflicts. There is still a short in-flight window between successful token verification and the eventual domain write; a concurrent revoke can win only after that request has passed verification.
+An issued token is returned once. D1 stores only its hash; token IDs and secrets are random and the token verifier looks up a token by ID before checking its hash. The active-token touch is conditional on `revoked_at IS NULL` and an unexpired `expires_at`. Token issue and revoke lifecycle events are appended to an event stream and committed in the same D1 batch as the token row. There is still a short in-flight window between successful token verification and the eventual domain write; a concurrent revoke can win only after that request has passed verification.
 
 ## Deprovisioning is not deletion
 
@@ -38,4 +38,4 @@ An issued token is returned once. D1 stores only its hash; token IDs and secrets
 
 Single-user SCIM PUT, PATCH, provider-sync, enable, disable, and role writes are translated to domain commands. Replaying the same request after it has already applied the same state reaches a no-op decision and appends no duplicate state event. Group create retries with the same `displayName` return the existing mapping without a second event. Membership changes across multiple users are committed in a single event batch after validating every target user and resulting role set; a concurrent stream conflict fails the entire batch.
 
-The externalId mapping row and the account event append are currently separate writes; a future transaction/outbox should make replacement fully atomic. Similarly, token rows and token audit events are separate writes today. Group mapping metadata can commit before a concurrent membership batch fails, but the multi-user role changes themselves are atomic. These are tracked follow-ups rather than completed transactional guarantees.
+SCIM writes use an atomic D1 batch when the application supplies `ScimAtomicStore`: the externalId row is committed in the same batch as the user account events, the token row is committed with its lifecycle audit event, and the group mapping event is committed with the multi-user membership events. A conflict in any statement rolls back the whole batch.

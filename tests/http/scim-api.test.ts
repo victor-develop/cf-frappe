@@ -1,6 +1,7 @@
 import {
   InMemoryScimTokenStore,
   InMemoryScimExternalIdStore,
+  InMemoryScimAtomicStore,
   RoleCatalogUserRoleValidator,
   RoleService,
   ScimGroupMappingService,
@@ -504,22 +505,28 @@ async function makeScimApp() {
   await roles.create({ actor: tenantAdmin, role: "Task Manager", tenantId: "acme" });
   await roles.create({ actor: tenantAdmin, role: "Engineering", tenantId: "acme" });
   await new RoleCatalogUserRoleValidator({ events: services.events }).validateRoles({ tenantId: "acme", roles: ["User"] });
+  const externalIds = new InMemoryScimExternalIdStore();
+  const tokensStore = new InMemoryScimTokenStore();
+  const atomicStore = new InMemoryScimAtomicStore(services.events, externalIds, tokensStore);
   const scim = new ScimService({
     users: userAccounts,
     roles,
     mappings: new ScimGroupMappingService({
       events: services.events,
+      atomicStore,
       ids: deterministicIds(["scim-group-event-1", "scim-group-event-2", "scim-group-event-3", "scim-group-event-4"]),
       clock: fixedClock(now)
     }),
     roleValidator: new RoleCatalogUserRoleValidator({ events: services.events }),
-    externalIds: new InMemoryScimExternalIdStore(),
+    externalIds,
+    atomicStore,
   });
   const tokens = new ScimTokenService({
-    tokens: new InMemoryScimTokenStore(),
+    tokens: tokensStore,
     tokenSecrets: deterministicPasswords(),
     ids: deterministicIds(["token-1", "secret-1", "audit-event-1", "token-2", "secret-2", "audit-event-2"]),
     events: services.events,
+    atomicStore,
     clock: fixedClock(now)
   });
   const adminActor: ActorResolver = unsafeHeaderActorResolver;

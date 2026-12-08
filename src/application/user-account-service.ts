@@ -49,6 +49,7 @@ import type { AuditEventStore } from "../ports/audit-event-store.js";
 import { systemClock, type Clock } from "../ports/clock.js";
 import type { EventStore } from "../ports/event-store.js";
 import type { EventAppendBatchEntry, EventBatchStore } from "../ports/event-store.js";
+import type { ScimAtomicOperation, ScimAtomicStore } from "../ports/scim-atomic-store.js";
 import { cryptoIdGenerator, type IdGenerator } from "../ports/id-generator.js";
 import type { PasswordHasher } from "../ports/password-hasher.js";
 import {
@@ -376,10 +377,45 @@ export class UserAccountService {
   }): Promise<readonly UserAccount[]> {
     ensureUserAccountAdmin(command.actor, this.adminRoles);
     const tenantId = resolveUserAccountActorTenant(command.actor, command.tenantId);
+    const prepared = await this.prepareRoleChanges(command);
+    const entries = prepared.entries;
+    if (entries.length === 0) {
+      return [];
+    }
     const batchEvents = this.events as EventStore & Partial<EventBatchStore>;
     if (typeof batchEvents.appendBatch !== "function") {
       throw notFound("Atomic user role changes are unavailable");
     }
+    const saved = await batchEvents.appendBatch(entries);
+    return await Promise.all(
+      entries.map(async (entry) => {
+        const userId = (entry.events[0]?.payload as { readonly userId?: string }).userId;
+        if (userId === undefined) {
+          throw notFound("Batched role change is missing a user id");
+        }
+        return publicUserAccount(
+          replayUserAccountAppend(
+            tenantId,
+            userId,
+            await this.events.readStream(userAccountsStream(tenantId, userId), { maxSequence: entry.expectedVersion }),
+            saved.filter((event) => event.stream === entry.stream)
+          )
+        );
+      })
+    );
+  }
+
+  async prepareRoleChanges(command: {
+    readonly actor: Actor;
+    readonly changes: readonly ApplyUserAccountRoleChange[];
+    readonly tenantId?: TenantId;
+    readonly metadata?: DocumentData;
+  }): Promise<{
+    readonly tenantId: TenantId;
+    readonly entries: readonly EventAppendBatchEntry[];
+  }> {
+    ensureUserAccountAdmin(command.actor, this.adminRoles);
+    const tenantId = resolveUserAccountActorTenant(command.actor, command.tenantId);
     const entries: EventAppendBatchEntry[] = [];
     for (const change of command.changes) {
       const userId = normalizeRequiredUserAccountText(change.userId, "User id");
@@ -407,26 +443,7 @@ export class UserAccountService {
         ]
       });
     }
-    if (entries.length === 0) {
-      return [];
-    }
-    const saved = await batchEvents.appendBatch(entries);
-    return await Promise.all(
-      entries.map(async (entry) => {
-        const userId = (entry.events[0]?.payload as { readonly userId?: string }).userId;
-        if (userId === undefined) {
-          throw notFound("Batched role change is missing a user id");
-        }
-        return publicUserAccount(
-          replayUserAccountAppend(
-            tenantId,
-            userId,
-            await this.events.readStream(userAccountsStream(tenantId, userId), { maxSequence: entry.expectedVersion }),
-            saved.filter((event) => event.stream === entry.stream)
-          )
-        );
-      })
-    );
+    return { tenantId, entries };
   }
 
   async enable(command: SetUserAccountEnabledCommand): Promise<UserAccount> {
@@ -437,7 +454,13 @@ export class UserAccountService {
     return this.changeEnabled(command, false);
   }
 
-  async syncProvider(command: SyncAuthProviderAccountCommand): Promise<UserAccount> {
+  async syncProvider(
+    command: SyncAuthProviderAccountCommand,
+    transaction?: {
+      readonly store: ScimAtomicStore;
+      readonly operations: readonly ScimAtomicOperation[];
+    }
+  ): Promise<UserAccount> {
     ensureUserAccountAdmin(command.actor, this.adminRoles);
     const tenantId = resolveUserAccountActorTenant(command.actor, command.tenantId);
     const provider = normalizeRequiredUserAccountText(command.provider, "Provider");
@@ -838,21 +861,33 @@ export class UserAccountService {
     readonly events: readonly {
       readonly payload: UserAccountEventPayload;
     }[];
+  }, transaction?: {
+    readonly store: ScimAtomicStore;
+    readonly operations: readonly ScimAtomicOperation[];
   }) {
     const occurredAt = this.clock.now();
-    return this.events.append(
-      options.stream,
-      options.expectedVersion,
-      options.events.map((item) => userAccountEvent({
-        id: this.ids.next("evt_"),
-        tenantId: options.tenantId,
-        stream: options.stream,
-        actorId: options.actorId,
-        occurredAt,
-        payload: item.payload,
-        ...(options.metadata === undefined ? {} : { metadata: options.metadata })
-      }))
-    );
+    const events = options.events.map((item) => userAccountEvent({
+      id: this.ids.next("evt_"),
+      tenantId: options.tenantId,
+      stream: options.stream,
+      actorId: options.actorId,
+      occurredAt,
+      payload: item.payload,
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata })
+    }));
+    if (transaction === undefined) {
+      return this.events.append(options.stream, options.expectedVersion, events);
+    }
+    return transaction.store.commit({
+      events: [
+        {
+          stream: options.stream,
+          expectedVersion: options.expectedVersion,
+          events
+        }
+      ],
+      operations: transaction.operations
+    });
   }
 
   private async markRecoveryDeliveryFailed<TPayload extends UserAccountEventPayload>(options: {

@@ -6,6 +6,7 @@ import type { RoleService } from "./role-service.js";
 import type { ScimGroupMappingService } from "./scim-group-mapping-service.js";
 import type { ScimGroupMappingRecord } from "./scim-group-events.js";
 import type { UserRoleValidator } from "./user-role-validator.js";
+import type { ScimAtomicOperation, ScimAtomicStore } from "../ports/scim-atomic-store.js";
 import type { ScimExternalIdStore } from "../ports/scim-external-id-store.js";
 import {
   applyScimUserPatch,
@@ -38,6 +39,7 @@ export interface ScimServiceOptions {
   readonly mappings: ScimGroupMappingService;
   readonly roleValidator: UserRoleValidator;
   readonly externalIds: ScimExternalIdStore;
+  readonly atomicStore: ScimAtomicStore;
 }
 
 export interface ScimUserList {
@@ -63,6 +65,7 @@ export class ScimService {
   private readonly mappings: ScimGroupMappingService;
   private readonly roleValidator: UserRoleValidator;
   private readonly externalIds: ScimExternalIdStore;
+  private readonly atomicStore: ScimAtomicStore;
 
   constructor(options: ScimServiceOptions) {
     this.users = options.users;
@@ -70,6 +73,40 @@ export class ScimService {
     this.mappings = options.mappings;
     this.roleValidator = options.roleValidator;
     this.externalIds = options.externalIds;
+    this.atomicStore = options.atomicStore;
+  }
+
+  private externalIdTransaction(
+    tenantId: string,
+    userId: string,
+    nextExternalId: string | undefined,
+    previousExternalId: string | undefined
+  ): {
+    readonly store: ScimAtomicStore;
+    readonly operations: readonly ScimAtomicOperation[];
+  } | undefined {
+    const operations: ScimAtomicOperation[] = [];
+    if (nextExternalId !== undefined && nextExternalId !== previousExternalId) {
+      operations.push({
+        kind: "ScimExternalIdClaim",
+        tenantId,
+        externalId: nextExternalId,
+        userId,
+        createdAt: new Date().toISOString()
+      });
+    }
+    if (previousExternalId !== undefined && (nextExternalId === undefined || nextExternalId !== previousExternalId)) {
+      operations.push({
+        kind: "ScimExternalIdRelease",
+        tenantId,
+        externalId: previousExternalId,
+        userId
+      });
+    }
+    if (operations.length === 0) {
+      return undefined;
+    }
+    return { store: this.atomicStore, operations };
   }
 
   async createUser(options: {
@@ -77,7 +114,7 @@ export class ScimService {
     readonly resource: unknown;
     readonly tenantId?: string;
     readonly location: string;
-    readonly metadata?: DocumentData;
+    readonly metadata?: DocumentData | undefined;
   }): Promise<ScimUserResource> {
     const write = parseScimUser(options.resource);
     const externalId = externalIdForWrite(write);
@@ -89,26 +126,14 @@ export class ScimService {
     await this.ensureUserAvailable(options.actor, userId, externalId, tenantId);
     const roles = write.roles ?? ["User"];
     await this.validateRoles(options.actor, tenantId, roles);
-    let claimedExternalId: { readonly externalId: string; readonly userId: string } | undefined;
-    try {
-      if (externalId !== undefined) {
-        await this.claimExternalId(tenantId, externalId, userId);
-        claimedExternalId = { externalId, userId };
-      }
-      const account = await this.syncAccount(options.actor, {
-        userId,
-        roles,
-        ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
-        ...(externalId === undefined ? {} : { externalId }),
-        active: write.active ?? true
-      }, options.tenantId, options.metadata);
-      return scimUserResource(account, scimExternalId(account, externalId), options.location);
-    } catch (error) {
-      if (claimedExternalId !== undefined) {
-        await this.releaseExternalId(tenantId, claimedExternalId.externalId, claimedExternalId.userId);
-      }
-      throw error;
-    }
+    const account = await this.syncAccount(options.actor, {
+      userId,
+      roles,
+      ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
+      ...(externalId === undefined ? {} : { externalId }),
+      active: write.active ?? true
+    }, options.tenantId, options.metadata, this.externalIdTransaction(tenantId, userId, externalId, undefined));
+    return scimUserResource(account, scimExternalId(account, externalId), options.location);
   }
 
   async getUser(options: {
@@ -143,7 +168,7 @@ export class ScimService {
     readonly resource: unknown;
     readonly tenantId?: string;
     readonly location: string;
-    readonly metadata?: DocumentData;
+    readonly metadata?: DocumentData | undefined;
   }): Promise<ScimUserResource> {
     const write = parseScimUser(options.resource);
     const currentState = await this.optionalAccount(options.actor, options.userId, options.tenantId);
@@ -157,88 +182,48 @@ export class ScimService {
       await this.ensureUserAvailable(options.actor, userId, externalId, options.tenantId);
       const roles = write.roles ?? ["User"];
       await this.validateRoles(options.actor, options.tenantId, roles);
-      let claimedExternalId: { readonly externalId: string; readonly userId: string } | undefined;
-      try {
-        if (externalId !== undefined) {
-          await this.claimExternalId(
-          tenantId,
-            externalId,
-            userId
-          );
-          claimedExternalId = { externalId, userId };
-        }
-        const account = await this.syncAccount(options.actor, {
-          userId,
-          roles,
-          ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
-          ...(externalId === undefined ? {} : { externalId }),
-          active: write.active ?? true
-        }, options.tenantId, options.metadata);
-        return scimUserResource(account, scimExternalId(account, externalId), options.location);
-      } catch (error) {
-        if (claimedExternalId !== undefined) {
-          await this.releaseExternalId(
-            tenantId,
-            claimedExternalId.externalId,
-            claimedExternalId.userId
-          );
-        }
-        throw error;
-      }
+      const account = await this.syncAccount(options.actor, {
+        userId,
+        roles,
+        ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
+        ...(externalId === undefined ? {} : { externalId }),
+        active: write.active ?? true
+      }, options.tenantId, options.metadata, this.externalIdTransaction(tenantId, userId, externalId, undefined));
+      return scimUserResource(account, scimExternalId(account, externalId), options.location);
     }
     await this.ensureUserNameImmutable(write, currentState);
     const previousExternalId = scimExternalId(currentState);
     const changedExternalId = externalId !== undefined && externalId !== previousExternalId;
-    try {
-      if (externalId !== undefined) {
-        await this.claimExternalId(
-          options.tenantId ?? currentState.tenantId,
-          externalId,
-          currentState.userId
-        );
-      }
-      await this.ensureExternalIdAvailable(options.actor, externalId, currentState.userId, options.tenantId);
-      const roles = write.roles ?? currentState.roles;
-      await this.validateRoles(options.actor, options.tenantId, roles);
-      const syncedAccount = await this.syncAccount(options.actor, {
-        userId: currentState.userId,
-        roles,
-        ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
-        ...(externalId === undefined ? {} : { externalId })
-      }, options.tenantId, options.metadata);
-      let account = await this.changeAccountEnabled(
-        options.actor,
-        syncedAccount,
-        currentState.enabled,
-        write.active ?? currentState.enabled,
-        options.tenantId,
-        options.metadata
-      );
-      account = await this.clearAccountEmail(
-        options.actor,
-        account,
-        write.email,
-        options.tenantId,
-        options.metadata
-      );
-      if (previousExternalId !== undefined && (changedExternalId || write.externalId === undefined)) {
-        await this.releaseExternalId(
-          options.tenantId ?? currentState.tenantId,
-          previousExternalId,
-          currentState.userId
-        );
-      }
-      return scimUserResource(account, scimExternalId(account, externalId), options.location);
-    } catch (error) {
-      if (changedExternalId && externalId !== undefined) {
-        await this.releaseExternalId(
-          options.tenantId ?? currentState.tenantId,
-          externalId,
-          currentState.userId
-        );
-      }
-      throw error;
-    }
+    await this.ensureExternalIdAvailable(options.actor, externalId, currentState.userId, options.tenantId);
+    const roles = write.roles ?? currentState.roles;
+    await this.validateRoles(options.actor, options.tenantId, roles);
+    const syncedAccount = await this.syncAccount(options.actor, {
+      userId: currentState.userId,
+      roles,
+      ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
+      ...(externalId === undefined ? {} : { externalId })
+    }, options.tenantId, options.metadata, this.externalIdTransaction(
+      options.tenantId ?? currentState.tenantId,
+      currentState.userId,
+      externalId,
+      previousExternalId
+    ));
+    let account = await this.changeAccountEnabled(
+      options.actor,
+      syncedAccount,
+      currentState.enabled,
+      write.active ?? currentState.enabled,
+      options.tenantId,
+      options.metadata
+    );
+    account = await this.clearAccountEmail(
+      options.actor,
+      account,
+      write.email,
+      options.tenantId,
+      options.metadata
+    );
+    return scimUserResource(account, scimExternalId(account, externalId), options.location);
   }
 
   async patchUser(options: {
@@ -247,7 +232,7 @@ export class ScimService {
     readonly patch: unknown;
     readonly tenantId?: string;
     readonly location: string;
-    readonly metadata?: DocumentData;
+    readonly metadata?: DocumentData | undefined;
   }): Promise<ScimUserResource> {
     const patches = parseScimPatch(options.patch);
     const current = await this.findAccount(options.actor, options.userId, options.tenantId);
@@ -256,56 +241,36 @@ export class ScimService {
     await this.ensureUserNameImmutable(write, current);
     const previousExternalId = scimExternalId(current);
     const changedExternalId = write.externalId !== undefined && write.externalId !== previousExternalId;
-    try {
-      if (write.externalId !== undefined) {
-        await this.claimExternalId(
-          options.tenantId ?? current.tenantId,
-          write.externalId,
-          current.userId
-        );
-      }
-      await this.ensureExternalIdAvailable(options.actor, write.externalId, current.userId, options.tenantId);
-      const roles = write.roles ?? current.roles;
-      await this.validateRoles(options.actor, options.tenantId, roles);
-      const syncedAccount = await this.syncAccount(options.actor, {
-        userId: current.userId,
-        ...(roles === undefined ? {} : { roles }),
-        ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
-        ...(write.externalId === undefined ? {} : { externalId: write.externalId })
-      }, options.tenantId, options.metadata);
-      let account = await this.changeAccountEnabled(
-        options.actor,
-        syncedAccount,
-        current.enabled,
-        write.active ?? current.enabled,
-        options.tenantId,
-        options.metadata
-      );
-      account = await this.clearAccountEmail(
-        options.actor,
-        account,
-        write.email,
-        options.tenantId,
-        options.metadata
-      );
-      if (previousExternalId !== undefined && (changedExternalId || write.externalId === undefined)) {
-        await this.releaseExternalId(
-          options.tenantId ?? current.tenantId,
-          previousExternalId,
-          current.userId
-        );
-      }
-      return scimUserResource(account, scimExternalId(account, write.externalId), options.location);
-    } catch (error) {
-      if (changedExternalId && write.externalId !== undefined) {
-        await this.releaseExternalId(
-          options.tenantId ?? current.tenantId,
-          write.externalId,
-          current.userId
-        );
-      }
-      throw error;
-    }
+    await this.ensureExternalIdAvailable(options.actor, write.externalId, current.userId, options.tenantId);
+    const roles = write.roles ?? current.roles;
+    await this.validateRoles(options.actor, options.tenantId, roles);
+    const syncedAccount = await this.syncAccount(options.actor, {
+      userId: current.userId,
+      ...(roles === undefined ? {} : { roles }),
+      ...(write.email === undefined || write.email === null ? {} : { email: write.email }),
+      ...(write.externalId === undefined ? {} : { externalId: write.externalId })
+    }, options.tenantId, options.metadata, this.externalIdTransaction(
+      options.tenantId ?? current.tenantId,
+      current.userId,
+      write.externalId,
+      previousExternalId
+    ));
+    let account = await this.changeAccountEnabled(
+      options.actor,
+      syncedAccount,
+      current.enabled,
+      write.active ?? current.enabled,
+      options.tenantId,
+      options.metadata
+    );
+    account = await this.clearAccountEmail(
+      options.actor,
+      account,
+      write.email,
+      options.tenantId,
+      options.metadata
+    );
+    return scimUserResource(account, scimExternalId(account, write.externalId), options.location);
   }
 
   async deleteUser(options: {
@@ -339,7 +304,7 @@ export class ScimService {
     }
     const roles = write.roles ?? [displayName];
     await this.validateRoles(options.actor, options.tenantId, roles);
-    const membership = await this.planMembership({
+    const membership = await this.prepareMembershipEvents({
       actor: options.actor,
       mapping: {
         groupId,
@@ -351,7 +316,8 @@ export class ScimService {
       addMembers: [],
       removeMembers: [],
       ...(write.members === undefined ? {} : { replaceMembers: write.members }),
-      ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId })
+      ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata })
     });
     const mapping = await this.mappings.create({
       actor: options.actor,
@@ -362,8 +328,7 @@ export class ScimService {
       ...(write.enabled === undefined ? {} : { enabled: write.enabled }),
       ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
       ...(options.metadata === undefined ? {} : { metadata: options.metadata })
-    });
-    await this.applyMembership(options.actor, membership, options.metadata, options.tenantId);
+    }, { events: membership.entries });
     return this.groupResource(mapping, options.actor, options.tenantId, options.location);
   }
 
@@ -419,14 +384,15 @@ export class ScimService {
       await this.validateRoles(options.actor, options.tenantId, roles);
     }
     const currentMembers = await this.groupMembers(mapping, await this.accounts(options.actor, options.tenantId));
-    const membership = await this.planMembership({
+    const membership = await this.prepareMembershipEvents({
       actor: options.actor,
       mapping: { ...mapping, roles },
       currentMembers,
       addMembers: [],
       removeMembers: [],
       ...(write.members === undefined ? {} : { replaceMembers: write.members }),
-      ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId })
+      ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata })
     });
     const updated = await this.mappings.update({
       actor: options.actor,
@@ -437,8 +403,7 @@ export class ScimService {
       ...(write.enabled === undefined ? {} : { enabled: write.enabled }),
       ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
       ...(options.metadata === undefined ? {} : { metadata: options.metadata })
-    });
-    await this.applyMembership(options.actor, membership, options.metadata, options.tenantId);
+    }, { events: membership.entries });
     return this.groupResource(updated, options.actor, options.tenantId, options.location);
   }
 
@@ -458,14 +423,15 @@ export class ScimService {
       await this.validateRoles(options.actor, options.tenantId, roles);
     }
     const currentMembers = await this.groupMembers(mapping, await this.accounts(options.actor, options.tenantId));
-    const membership = await this.planMembership({
+    const membership = await this.prepareMembershipEvents({
       actor: options.actor,
       mapping: { ...mapping, roles },
       currentMembers,
       addMembers: patch.addMembers,
       removeMembers: patch.removeMembers,
       ...(patch.replaceMembers === undefined ? {} : { replaceMembers: patch.replaceMembers }),
-      ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId })
+      ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata })
     });
     const updated = await this.mappings.update({
       actor: options.actor,
@@ -476,8 +442,7 @@ export class ScimService {
       ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
       ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
       ...(options.metadata === undefined ? {} : { metadata: options.metadata })
-    });
-    await this.applyMembership(options.actor, membership, options.metadata, options.tenantId);
+    }, { events: membership.entries });
     return this.groupResource(updated, options.actor, options.tenantId, options.location);
   }
 
@@ -573,6 +538,28 @@ export class ScimService {
       });
     }
     return changes;
+  }
+
+  private async prepareMembershipEvents(options: {
+    readonly actor: Actor;
+    readonly mapping: ScimGroupMappingRecord;
+    readonly currentMembers: readonly ScimGroupMember[];
+    readonly addMembers: readonly string[];
+    readonly removeMembers: readonly string[];
+    readonly replaceMembers?: readonly string[];
+    readonly tenantId?: string;
+    readonly metadata?: DocumentData;
+  }): Promise<{
+    readonly entries: readonly import("../ports/event-store.js").EventAppendBatchEntry[];
+  }> {
+    const changes = await this.planMembership(options);
+    const prepared = await this.users.prepareRoleChanges({
+      actor: options.actor,
+      changes,
+      ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata })
+    });
+    return { entries: prepared.entries };
   }
 
   private async applyMembership(
@@ -725,7 +712,11 @@ export class ScimService {
       readonly active?: boolean;
     },
     tenantId?: string,
-    metadata?: DocumentData
+    metadata?: DocumentData,
+    transaction?: {
+      readonly store: ScimAtomicStore;
+      readonly operations: readonly ScimAtomicOperation[];
+    }
   ) {
     return this.users.syncProvider({
       actor,
@@ -738,7 +729,7 @@ export class ScimService {
       ...(write.active === undefined ? {} : { enabled: write.active }),
       ...(tenantId === undefined ? {} : { tenantId }),
       ...(metadata === undefined ? {} : { metadata })
-    });
+    }, transaction);
   }
 
   private async changeAccountEnabled(

@@ -167,6 +167,31 @@ export async function appendScimGroupMappingEvent(
   ]) as readonly DomainEvent<ScimGroupMappingEventPayload>[];
 }
 
+export function scimGroupMappingEvent(
+  input: {
+    readonly tenantId: TenantId;
+    readonly actor: Actor;
+    readonly metadata?: DocumentData | undefined;
+    readonly ids: IdGenerator;
+    readonly clock: Clock;
+    readonly payload: ScimGroupMappingEventPayload;
+  }
+): NewDomainEvent<ScimGroupMappingEventPayload> {
+  const stream = scimGroupMappingsStream(input.tenantId);
+  return {
+    id: input.ids.next("evt_"),
+    tenantId: input.tenantId,
+    stream,
+    type: scimGroupMappingEventType(input.payload),
+    doctype: "__ScimGroupMappings",
+    documentName: "catalog",
+    actorId: input.actor.id,
+    occurredAt: input.clock.now(),
+    payload: input.payload,
+    metadata: input.metadata ?? {}
+  };
+}
+
 declare module "../core/types.js" {
   interface DomainEventPayloadMap {
     readonly ScimGroupMappingCreated: Extract<
